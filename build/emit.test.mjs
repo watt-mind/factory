@@ -1320,7 +1320,17 @@ test("emit packages /factory-baseline, bundled project-conventions/code-security
     path.join(ROOT, "docs", "project-conventions.md"),
     "utf8",
   );
-  for (const marker of ["PC-01", "PC-23", "W-13", "H-8", "R-6"]) {
+  for (const marker of [
+    "PC-01",
+    "PC-23",
+    "PC-24",
+    "W-13",
+    "H-8",
+    "R-6",
+    "Stylelint",
+    "shellcheck",
+    "actionlint",
+  ]) {
     expect(conventions).toContain(marker);
   }
 
@@ -1358,12 +1368,12 @@ test("emit packages /factory-baseline, bundled project-conventions/code-security
     "utf8",
   );
   expect(audit).toContain("docs/project-conventions.md");
-  expect(audit).toContain("PC-23");
+  expect(audit).toContain("PC-24");
   expect(audit).toContain("/factory-baseline");
 
   const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
   expect(readme).toContain("`/factory-baseline`");
-  expect(readme).toContain("PC-01`..`PC-23");
+  expect(readme).toContain("PC-01`..`PC-24");
 });
 
 test("SkillEvaluator quality config, proceed-with-gates trigger, and factory-work command delegation stay aligned", () => {

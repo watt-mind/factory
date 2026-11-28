@@ -1,6 +1,6 @@
 # factory-audit
 
-> Audit this repo against the project-conventions baseline (PC-01..PC-23); file gaps or apply with --fix
+> Audit this repo against the project-conventions baseline (PC-01..PC-24); file gaps or apply with --fix
 
 Audit a repository against Factory's conventions baseline in `docs/project-conventions.md` (`shared/skills/factory-baseline/references/project-conventions.md`) and `docs/code-security.md` (overlaying `~/Develop/hdkiller/docs/guides/project-conventions.md` when present locally), and turn gaps into tracked work.
 
@@ -8,7 +8,7 @@ Default target is the repo I'm currently in. Interpret $ARGUMENTS as a different
 
 ## 1. Grade every check
 
-Work through the **conformance table** — `PC-01` … `PC-23` — in order. That table is the source of truth for what's required; read it fresh each run rather than from memory, since it changes as the baseline grows.
+Work through the **conformance table** — `PC-01` … `PC-24` — in order. That table is the source of truth for what's required; read it fresh each run rather than from memory, since it changes as the baseline grows.
 
 For each check, record **PASS / FAIL / N/A** plus the evidence you actually observed: the command you ran and its relevant output, or the file and line. An unverified PASS is worse than a FAIL — it certifies something nobody checked.
 

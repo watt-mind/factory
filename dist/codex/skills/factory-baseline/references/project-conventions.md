@@ -1,6 +1,6 @@
 # Project Conventions Baseline
 
-Portable GitHub quality, CI, security, worktree, and agent-entry baseline for Factory-managed repositories (`PC-01`…`PC-23`).
+Portable GitHub quality, CI, security, worktree, and agent-entry baseline for Factory-managed repositories (`PC-01`…`PC-24`).
 
 When an operator workspace maintains local org-specific overlays (for example, team/project mappings or private runner labels via `$FACTORY_CONVENTIONS_OVERLAY` or your org's infra docs), those overlay this baseline without duplicating it.
 
@@ -12,7 +12,7 @@ Related baseline: [`code-security.md`](./code-security.md).
 
 Every long-lived repository should enforce:
 
-1. **PR quality gates (`PC-01`, `PC-02`)** — lint, typecheck, format check, and unit tests on every PR.
+1. **PR quality gates (`PC-01`, `PC-02`, `PC-24`)** — lint every surface present in the repo, typecheck, format check, and unit tests on every PR.
 2. **Dependency hygiene (`PC-07`, `PC-08`)** — Dependabot for package ecosystems + GitHub Actions, vulnerability alerts, and automated security updates.
 3. **Security scanning (`PC-06`)** — CodeQL (where plan permits) plus Semgrep, Gitleaks, and Actionlint SAST baseline ([`code-security.md`](./code-security.md)).
 4. **Branch protection (`PC-11`)** — required status checks and no force-push / branch deletion on deploy (`main`/`master`) and integration (`develop`) branches.
@@ -73,6 +73,20 @@ PR runs cancel superseded commits on the same PR, while push runs key by `github
 | `test:unit` (or `test`)   | Targeted unit test command                               |
 
 Ignore generated build/framework dirs (`.nuxt`, `.next`, `dist`, coverage) in ESLint and Prettier configs.
+
+#### Surface-complete linting (`PC-24`)
+
+Lint **every file surface present in the repo**, not only the primary application language. When a repository contains stylesheets, shell scripts, GitHub Actions workflows, Dockerfiles, or structured config/docs, wire the matching linter into `ci.yml` (or `security.yml` for `actionlint`) and local hooks where fast. Skip a linter only when that surface does not exist in the repo.
+
+| Surface          | Trigger in repo                    | Recommended linter                     |
+| :--------------- | :--------------------------------- | :------------------------------------- |
+| JS / TS          | `*.{js,jsx,ts,tsx,mjs,cjs}`        | ESLint (or Biome) + Prettier           |
+| Python           | `*.py`                             | Ruff                                   |
+| CSS / SCSS       | `*.{css,scss}`                     | Stylelint                              |
+| Shell scripts    | `*.sh`, `bin/*` with shell shebang | `shellcheck` (and optionally `shfmt`)  |
+| GitHub Actions   | `.github/workflows/*.{yml,yaml}`   | `actionlint` (also covered by `PC-06`) |
+| Dockerfiles      | `Dockerfile*`, `*.Dockerfile`      | `hadolint`                             |
+| YAML / MD / JSON | `*.{yml,yaml,md,json}`             | `yamllint` / `markdownlint` / Prettier |
 
 #### Local Git quality hooks (`PC-10`)
 
@@ -235,7 +249,7 @@ This file (CLAUDE.md) is an entry point to ensure you find the centralized instr
 
 ---
 
-## 5. Conformance Audit (`PC-01` … `PC-23`)
+## 5. Conformance Audit (`PC-01` … `PC-24`)
 
 Grade each check **PASS**, **FAIL**, or **N/A** (with an explicit repo-grounded reason) against `origin/<base>` and live GitHub API state:
 
@@ -264,3 +278,4 @@ Grade each check **PASS**, **FAIL**, or **N/A** (with an explicit repo-grounded 
 | `PC-21` | Deterministic dev login for authenticated UIs         | `bin/dev-login.sh` exists, named in `AGENTS.md`, fails closed in prod (N/A if no UI auth)                                                                 | high                           |
 | `PC-22` | Parallel-safe CI on shared runner hosts (`H-1`…`H-8`) | Graded per `H-1`…`H-8` (`-p <repo>-e2e-${{ github.run_id }}`, `always()` down, no `prune`)                                                                | high (blocker with docker E2E) |
 | `PC-23` | Container registry hygiene (`R-1`…`R-6`)              | Graded per `R-1`…`R-6` (`provenance: false`, `sbom: false`, scheduled SHA cleanup)                                                                        | high (when pushing images)     |
+| `PC-24` | Surface-complete linting for all repo file types      | Every surface present (CSS/SCSS → Stylelint, shell → `shellcheck`, workflows → `actionlint`, Dockerfiles → `hadolint`, etc.) has a wired CI linter        | medium                         |
