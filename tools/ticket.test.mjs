@@ -49,6 +49,7 @@ import {
   resolveRepoNameForFile,
   isLinearIssueKey,
   parseGithubRemoteSlug,
+  claimTicket,
   controlPlaneMismatchWarning,
   resolveControlPlaneTarget,
   resolveControlPlaneForList,
@@ -3088,4 +3089,49 @@ test("CLI file validates --body-file / --body / --todo / --state conflicts and f
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("claimTicket records model attribution comment only when --model is given and claim succeeds (GH-2498)", async () => {
+  const comments = [];
+  const cp = {
+    async claim(key, { harness }) {
+      return { ok: true, identifier: key, assignee: "Laszlo Racz", harness };
+    },
+    async comment(key, body) {
+      comments.push([key, body]);
+    },
+  };
+
+  const withModel = await claimTicket(cp, "CLNT-9354", {
+    harness: "antigravity",
+    model: "gemini-4-neon",
+  });
+  expect(withModel).toMatchObject({
+    ok: true,
+    harness: "antigravity",
+    model: "gemini-4-neon",
+  });
+  expect(comments).toEqual([
+    ["CLNT-9354", "Claimed by antigravity (gemini-4-neon)"],
+  ]);
+
+  comments.length = 0;
+  const withoutModel = await claimTicket(cp, "CLNT-9355", { harness: "codex" });
+  expect(withoutModel.ok).toBe(true);
+  expect(comments).toEqual([]);
+
+  const lostCp = {
+    async claim(key) {
+      return { ok: false, identifier: key, assignee: "Other Agent" };
+    },
+    async comment(key, body) {
+      comments.push([key, body]);
+    },
+  };
+  const lost = await claimTicket(lostCp, "CLNT-9356", {
+    harness: "claude",
+    model: "claude-opus-4-6",
+  });
+  expect(lost.ok).toBe(false);
+  expect(comments).toEqual([]);
 });
