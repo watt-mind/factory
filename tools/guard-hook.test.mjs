@@ -1,10 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  detectHarness,
   evaluatePreToolUse,
   formatDenyOutput,
+  formatHookResult,
+  installGuardHooks,
   isGitWorktree,
 } from "./guard-hook.mjs";
 
@@ -184,6 +193,114 @@ describe("isGitWorktree", () => {
       expect(isGitWorktree(wtSub)).toBe(true);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Antigravity and Codex protocols", () => {
+  test("auto-detects Antigravity toolCall payload and formats allow/deny JSON", () => {
+    const payload = {
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: "gh pr checks 2489 --watch" },
+      },
+      cwd: "/tmp/repo",
+    };
+    expect(detectHarness(payload)).toBe("antigravity");
+    const decision = evaluatePreToolUse(payload);
+    expect(decision?.rule).toBe("gh-pr-checks");
+
+    const deny = formatHookResult(decision, "antigravity");
+    expect(deny.exitCode).toBe(0);
+    expect(JSON.parse(deny.stdout)).toEqual({
+      decision: "deny",
+      reason: decision.reason,
+    });
+
+    const allow = formatHookResult(null, "antigravity");
+    expect(allow.exitCode).toBe(0);
+    expect(JSON.parse(allow.stdout)).toEqual({ decision: "allow" });
+  });
+
+  test("formats Codex deny as exit 2 + stderr and allow as exit 0", () => {
+    const decision = evaluatePreToolUse({
+      tool_name: "Bash",
+      tool_input: { command: "sleep 30" },
+    });
+    const deny = formatHookResult(decision, "codex");
+    expect(deny.exitCode).toBe(2);
+    expect(deny.stdout).toBe("");
+    expect(deny.stderr).toContain("Blocked fixed `sleep 30`");
+
+    const allow = formatHookResult(null, "codex");
+    expect(allow).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+  });
+
+  test("installGuardHooks merges idempotently across claude, antigravity, and codex without clobbering existing hooks", () => {
+    const tmpHome = mkdtempSync(path.join(os.tmpdir(), "guard-hook-install-"));
+    try {
+      mkdirSync(path.join(tmpHome, ".claude"), { recursive: true });
+      mkdirSync(path.join(tmpHome, ".gemini", "config"), { recursive: true });
+      mkdirSync(path.join(tmpHome, ".codex"), { recursive: true });
+
+      writeFileSync(
+        path.join(tmpHome, ".claude", "settings.json"),
+        JSON.stringify({
+          hooks: { SessionStart: [{ matcher: "*", hooks: [] }] },
+        }),
+      );
+      writeFileSync(
+        path.join(tmpHome, ".gemini", "config", "hooks.json"),
+        JSON.stringify({ herdr: { PreInvocation: [] } }),
+      );
+      writeFileSync(
+        path.join(tmpHome, ".codex", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "*",
+                hooks: [{ type: "command", command: "orca-hook.sh" }],
+              },
+            ],
+          },
+        }),
+      );
+
+      // Run twice to verify idempotency
+      installGuardHooks({ homeDir: tmpHome });
+      installGuardHooks({ homeDir: tmpHome });
+
+      const claude = JSON.parse(
+        readFileSync(path.join(tmpHome, ".claude", "settings.json"), "utf8"),
+      );
+      expect(claude.hooks.SessionStart).toHaveLength(1);
+      expect(claude.hooks.PreToolUse).toHaveLength(1);
+      expect(claude.hooks.PreToolUse[0].hooks[0].command).toBe(
+        "factory guard-hook",
+      );
+
+      const agy = JSON.parse(
+        readFileSync(
+          path.join(tmpHome, ".gemini", "config", "hooks.json"),
+          "utf8",
+        ),
+      );
+      expect(agy.herdr).toBeDefined();
+      expect(agy["factory-guard"].PreToolUse[0].hooks[0].command).toBe(
+        "factory guard-hook --harness antigravity",
+      );
+
+      const codex = JSON.parse(
+        readFileSync(path.join(tmpHome, ".codex", "hooks.json"), "utf8"),
+      );
+      expect(codex.hooks.PreToolUse).toHaveLength(2);
+      expect(codex.hooks.PreToolUse[0].hooks[0].command).toBe("orca-hook.sh");
+      expect(codex.hooks.PreToolUse[1].hooks[0].command).toBe(
+        "factory guard-hook --harness codex",
+      );
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
     }
   });
 });
