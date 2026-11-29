@@ -211,7 +211,7 @@ test("Owned Paths explicitly declared not-applicable for a non-code deploy ticke
     "None in-repo — this ticket only closes the two named GitHub PRs and records the decision.",
   ];
   for (const body of variants) {
-    const desc = `## Owned Paths\n\n${body}\n\n## Verification Command\n\nSome evidence.`;
+    const desc = `## Owned Paths\n\n${body}\n\n## Evidence Required\n\nDokploy deploy log and live healthcheck URL.`;
     expect(templateGaps(desc), body).toEqual([]);
   }
 });
@@ -470,4 +470,27 @@ test("ownedPathsBreadthGaps flags globs, bare directories, and duplicate heading
   expect(gaps[0]).toContain("src/**");
   expect(gaps[0]).toContain("backend/services");
   expect(gaps[1]).toContain("Duplicate Owned Paths headings");
+});
+
+test("templateGaps aligns with parseVerificationSpec for embedded commands, generic/vague substitutes, and structured manual verification (GH-2500)", () => {
+  const embedded = `## Owned Paths\n- \`src/a.ts\`\n\n## Acceptance Criteria\n- [ ] Passes \`bun test src/a.test.ts\``;
+  const embeddedGaps = templateGaps(embedded);
+  expect(embeddedGaps).toHaveLength(1);
+  expect(embeddedGaps[0]).toContain(
+    "embedded outside a supported verification section",
+  );
+
+  const vague = `## Owned Paths\n- \`src/a.ts\`\n\n## Verification Command\nVerify manually.`;
+  expect(templateGaps(vague)[0]).toContain("generic or vague substitute");
+
+  const generic = `## Owned Paths\n- \`src/a.ts\`\n\n## Verification Command\n\`git diff --check\``;
+  expect(templateGaps(generic)[0]).toContain("generic or vague substitute");
+
+  const validManual = `## Owned Paths\n- \`src/styles.css\`\n\n## Manual Verification\n- **Setup:** Local dev server on 390px mobile viewport.\n- **Steps:** Open /settings and scroll.\n- **Pass criteria:** No horizontal overflow.\n- **Evidence:** Screenshot attached to PR.`;
+  expect(templateGaps(validManual)).toEqual([]);
+
+  const incompleteManual = `## Owned Paths\n- \`src/styles.css\`\n\n## Manual Verification\n- **Setup:** Local dev server.`;
+  expect(templateGaps(incompleteManual)[0]).toContain(
+    "Incomplete Manual Verification",
+  );
 });

@@ -40,6 +40,7 @@ import {
   unclaimTicket,
   fileTicket,
   closureCheckMessages,
+  verificationCheckMessages,
   doneCheckMessages,
   descriptionReplacementRequest,
   replacementSucceeded,
@@ -3134,4 +3135,44 @@ test("claimTicket records model attribution comment only when --model is given a
   });
   expect(lost.ok).toBe(false);
   expect(comments).toEqual([]);
+});
+
+test("verificationCheckMessages enforces shared verification contract before ai:agent-ready promotion (GH-2500)", () => {
+  expect(
+    verificationCheckMessages({
+      description:
+        "## Verification Command\n`bun test tools/ticket.test.mjs`\n",
+    }),
+  ).toEqual([]);
+
+  expect(
+    verificationCheckMessages({
+      description: `## Manual Verification
+- **Setup:** Staging env with demo user
+- **Steps:** Open /billing and click Export
+- **Pass criteria:** CSV downloads with current month rows
+- **Evidence:** Screenshot of downloaded CSV attached`,
+    }),
+  ).toEqual([]);
+
+  const embedded = verificationCheckMessages({
+    description:
+      "## Acceptance Criteria\n- [ ] `bun test tools/ticket.test.mjs` passes\n",
+  });
+  expect(embedded).toHaveLength(1);
+  expect(embedded[0]).toContain(
+    "embedded outside a supported verification section",
+  );
+
+  const generic = verificationCheckMessages({
+    description: "## Verification Command\n`git diff --check`\n",
+  });
+  expect(generic).toHaveLength(1);
+  expect(generic[0]).toContain("generic or vague substitute");
+
+  const incomplete = verificationCheckMessages({
+    description: "## Manual Verification\n- **Setup:** Local dev server\n",
+  });
+  expect(incomplete).toHaveLength(1);
+  expect(incomplete[0]).toContain("Incomplete Manual Verification");
 });

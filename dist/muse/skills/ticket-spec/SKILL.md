@@ -33,7 +33,16 @@ If the ticket already carries a `tier:*` label, leave it — don't recompute or 
 
 It is fine for the verification command to _fail_ — that's the bug. It must not _error_: a wrong path, a missing script, a task name that doesn't exist.
 
-**Scope `Verification Command` to targeted tests, never the full suite.** Name the exact unit, integration, or E2E test file(s) or filter exercising the ticket's change rather than bare `bun test`, `npm test`, `uv run pytest`, `cargo test --workspace`, or full Playwright runs when CI covers the suite. Attribute deferred full-suite runs and whole-project coverage thresholds to CI, and require the implementing PR's `## Handoff` (`Risks`) to list any deferred full-suite or coverage check explicitly as residual risk.
+**Scope `Verification Command` to targeted tests, never the full suite.** Name the exact unit, integration, or E2E test file(s) or filter exercising the ticket's change rather than bare `bun test`, `npm test`, `uv run pytest`, `cargo test --workspace`, or full Playwright runs when CI covers the suite. Put the command under `## Verification Command` (not embedded inside Acceptance Criteria or prose), and reject generic substitutes (e.g. bare `git diff --check`) or vague "verify manually" lines. Attribute deferred full-suite runs and whole-project coverage thresholds to CI, and require the implementing PR's `## Handoff` (`Risks`) to list any deferred full-suite or coverage check explicitly as residual risk.
+
+**Structured `## Manual Verification` when no meaningful command exists (or alongside automated checks).** When no meaningful automated command can verify the change (or when explicit manual QA is needed alongside an automated command), include a `## Manual Verification` section with all four required fields:
+
+- **Setup:** environment, browser or device, and test data.
+- **Steps:** reproducible steps to open, act, or observe.
+- **Pass criteria:** observable result that confirms the fix.
+- **Evidence:** what to attach or record (screenshot, trace, or reviewer sign-off).
+
+Accept manual-only verification at promotion only when the assigned lane or named reviewer can perform it; if it requires an unavailable device, environment, or human-only decision, record that specific dependency (`Unavailable dependency: ...`) and hold the ticket instead of promoting.
 
 **Specify a post-deploy check when runtime boundaries move.** When a ticket changes HTTP/API contracts, user-facing flows, SSR/routing, auth/middleware, DB migrations, Dockerfiles/workflows, or external integrations, include a `- [ ] Post-deploy: <observable live check on staging/prod; read-only on prod>` bullet inside `Acceptance Criteria` (keeping the five-section template intact).
 

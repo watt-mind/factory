@@ -92,6 +92,7 @@ import {
 } from "../lib/control-plane/labels.mjs";
 import {
   parseOwnedPaths,
+  parseVerificationSpec,
   ownedPathsClosureGaps,
   readPinManifestRequirements,
   formatOwnedPathClosureGaps,
@@ -1328,6 +1329,15 @@ export function closureCheckMessages(issue) {
   return formatOwnedPathClosureGaps(gaps);
 }
 
+/**
+ * Validate verification readiness before adding `ai:agent-ready`, using the
+ * exact same parser/contract as `label-guard.mjs` and dispatch/handoff.
+ */
+export function verificationCheckMessages(issue) {
+  const spec = parseVerificationSpec(issue?.description ?? "");
+  return spec.ok ? [] : [spec.diagnostic];
+}
+
 const GIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
 
 function normalizeGitSha(value) {
@@ -2208,6 +2218,12 @@ const VERBS = {
           `Cannot add ai:agent-ready on ${key}: Owned Paths closure policy not satisfied:\n${gaps.map((g) => `- ${g}`).join("\n")}`,
         );
       }
+      const verificationGaps = verificationCheckMessages(issue);
+      if (verificationGaps.length) {
+        throw new Error(
+          `Cannot add ai:agent-ready on ${key}: verification readiness not satisfied:\n${verificationGaps.map((g) => `- ${g}`).join("\n")}`,
+        );
+      }
     }
 
     await transitionThenComment(
@@ -2282,6 +2298,14 @@ const VERBS = {
       ...(has("todo") ? ["ai:agent-ready"] : []),
       ...flagAll("label"),
     ];
+    if (wanted.includes("ai:agent-ready")) {
+      const verificationGaps = verificationCheckMessages({ description: body });
+      if (verificationGaps.length) {
+        throw new Error(
+          `Cannot create ticket with ai:agent-ready: verification readiness not satisfied:\n${verificationGaps.map((g) => `- ${g}`).join("\n")}`,
+        );
+      }
+    }
     await fileTicket(cp, {
       team,
       title,
