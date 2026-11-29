@@ -32,6 +32,8 @@ import {
   latestBacklogReviewReceipt,
 } from "../lib/backlog-review-receipt.mjs";
 import {
+  broadOwnedPaths,
+  duplicateOwnedPathsSections,
   parseOwnedPaths,
   ticketSections,
   ownedPathsClosureGaps,
@@ -106,6 +108,43 @@ export function templateGaps(description = "") {
   });
   if (!verified) gaps.push("Verification Command");
 
+  return gaps;
+}
+
+/**
+ * Extract allowlisted closure globs (e.g. `dist/**`, `plugins/core/**`) from a
+ * repo's `ownedPathsPolicy` so legitimate generated-tree closures are not
+ * flagged as overly broad.
+ */
+export function repoClosureAllowGlobs(repo) {
+  const direct = repo?.ownedPathsPolicy?.direct;
+  if (!Array.isArray(direct)) return [];
+  return direct.flatMap((rule) =>
+    Array.isArray(rule?.requires) ? rule.requires : [],
+  );
+}
+
+/**
+ * Flag overly broad Owned Paths entries (globs/directories outside repo
+ * closure allowlist) and duplicate `## Owned Paths` headings (which union old
+ * broad globs when respec'd via append).
+ */
+export function ownedPathsBreadthGaps(description = "", repo = null) {
+  const gaps = [];
+  const broad = broadOwnedPaths(description, {
+    allowGlobs: repoClosureAllowGlobs(repo),
+  });
+  if (broad.length) {
+    gaps.push(
+      `Broad Owned Paths (blocks parallel dispatch — narrow to concrete files): ${broad.join(", ")}`,
+    );
+  }
+  const dupCount = duplicateOwnedPathsSections(description);
+  if (dupCount) {
+    gaps.push(
+      `Duplicate Owned Paths headings (${dupCount} blocks are unioned — consolidate with \`factory ticket detail --replace\`)`,
+    );
+  }
   return gaps;
 }
 
@@ -315,6 +354,9 @@ export async function main(
       await Promise.all(
         issues.map(async (issue) => {
           const gapNames = [...templateGaps(issue.description ?? "")];
+          gapNames.push(
+            ...ownedPathsBreadthGaps(issue.description ?? "", repo),
+          );
           const closure = ownedPathsClosureGuard(
             issue.description ?? "",
             repo,

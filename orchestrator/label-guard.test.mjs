@@ -15,6 +15,7 @@ import {
   backlogReviewReceiptGuard,
   demote,
   fetchReadyIssues,
+  ownedPathsBreadthGaps,
   ownedPathsClosureGuard,
   readyPinGuard,
   stripInvalidBacklogReviewed,
@@ -450,4 +451,23 @@ test("main --apply strips invalid backlog-reviewed labels while preserving valid
   expect(removed).toEqual([["CLNT-302", { remove: ["backlog-reviewed"] }]]);
   expect(commented.length).toBe(1);
   expect(commented[0][0]).toBe("CLNT-302");
+});
+
+test("ownedPathsBreadthGaps flags globs, bare directories, and duplicate headings while honoring closure allowlist (GH-2492)", () => {
+  const repo = {
+    ownedPathsPolicy: {
+      direct: [
+        { source: "shared/**", requires: ["dist/**", "plugins/core/**"] },
+      ],
+    },
+  };
+  const clean = `## Owned Paths\n- \`shared/commands/factory-sweep.md\`\n- \`dist/**\`\n- \`plugins/core/**\``;
+  expect(ownedPathsBreadthGaps(clean, repo)).toEqual([]);
+
+  const broadAndDup = `## Owned Paths\n- \`src/**\`\n- \`backend/services\`\n\n## Owned Paths\n- \`src/a.ts\``;
+  const gaps = ownedPathsBreadthGaps(broadAndDup, repo);
+  expect(gaps).toHaveLength(2);
+  expect(gaps[0]).toContain("src/**");
+  expect(gaps[0]).toContain("backend/services");
+  expect(gaps[1]).toContain("Duplicate Owned Paths headings");
 });
