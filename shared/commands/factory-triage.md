@@ -16,7 +16,17 @@ Before working an issue, mark it so it appears in **Agents In Flight** and no ot
 
 Claim one issue at a time as you get to it, not all of them up front — a batch claimed and then abandoned blocks the queue for everything you never reached.
 
-**Answered holds come first.** Before the Triage pile, check for tickets carrying `ai:blocked` (in `Blocked` or `Triage`) that have a comment newer than the label's application — the orchestrator's gate resurfaces exactly these, and a human answer that sits unread costs a round-trip through the slowest part of the pipeline. For each: read the reply, **remove `ai:blocked`**, then re-run promote-or-hold below with the answer in hand (and record the decision in the product-decisions doc where it belongs). If the reply doesn't actually resolve the hold, comment a sharper question and **re-add `ai:blocked`** — removing and re-adding is required, not optional: the fresh label event is what resets the orchestrator's reply detection, and a hold that keeps the old label event gets re-examined every tick forever.
+**Answered holds come first.** Before the Triage pile, check for tickets carrying `ai:blocked` (in `Blocked` or `Triage`) that have a comment newer than the label's application — the orchestrator's gate resurfaces exactly these, and a human answer that sits unread costs a round-trip through the slowest part of the pipeline. For each: read the reply, **remove `ai:blocked`**, then re-run promote-or-hold below with the answer in hand (and record the decision in the product-decisions doc where it belongs; if the ticket carried a backlog review receipt and its disposition changes, post a refreshed receipt). If the reply doesn't actually resolve the hold, comment a sharper question and **re-add `ai:blocked`** — removing and re-adding is required, not optional: the fresh label event is what resets the orchestrator's reply detection, and a hold that keeps the old label event gets re-examined every tick forever.
+
+## Backlog review receipts
+
+A valid backlog review receipt records **Disposition**, **Evidence**, and **Review again when**. Reuse it when routing instead of re-deriving from scratch, while still verifying code claims against `origin/<base>`:
+
+- **Confirmed work** — route straight to specification (steps 1–4 below: verify §5 sections, `Owned Paths`, `Verification Command`, and `tier:*` before promoting).
+- **Recurrence-only / monitor dispositions** — keep the issue out of `Todo` / `ai:agent-ready` and leave it monitored without comment churn unless its `Review again when` trigger has fired, new evidence invalidates the disposition, or the operator explicitly names it.
+- **Answered holds** — process answered holds first (above) and refresh the receipt when the disposition changes.
+- **Labels alone never hide tickets.** If a ticket carries a backlog-reviewed label without a valid receipt (missing `Disposition`, `Evidence`, or `Review again when`), triage it normally.
+- **Dispatch eligibility stays independent.** A backlog review receipt or label never substitutes for §5 specification and never grants or blocks dispatch eligibility (`Todo` + `ai:agent-ready` + unassigned).
 
 For each issue in `Triage` state, plus any `Todo` issue that is missing the `ai:agent-ready` label **or carries it without actually satisfying §5** (see step 0 below):
 
@@ -48,4 +58,4 @@ Batch newly held tickets into a single `factory notify "BLOCKED <repo> triage: <
 
 Do **not** start implementing anything — triage only. Never promote a ticket you couldn't verify against the actual codebase.
 
-Finish with a summary table: issue, action taken (promoted / held / duplicate / closed), and what's blocking each held one.
+Finish with a summary table: issue, action taken (promoted / held / monitored / duplicate / closed), and what's blocking each held one.
