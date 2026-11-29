@@ -23,12 +23,12 @@ Claim one issue at a time as you get to it, not all of them up front — a batch
 
 ## Backlog review receipts
 
-A valid backlog review receipt records **Disposition**, **Evidence**, and **Review again when**. Reuse it when routing instead of re-deriving from scratch, while still verifying code claims against `origin/<base>`:
+A valid backlog review receipt uses the canonical `## Backlog Review Receipt` block with a closed `Disposition` (`confirmed` | `monitor` | `blocked` | `retired`), non-empty `Evidence`, an observable `Review again when` trigger, and `Reviewed at: <YYYY-MM-DD> (<origin/base short SHA>)`. When a ticket carries multiple receipts, the **newest receipt governs**. Reuse it when routing instead of re-deriving from scratch, while still verifying code claims against `origin/<base>`:
 
-- **Confirmed work** — route straight to specification (steps 1–4 below: verify §5 sections, `Owned Paths`, `Verification Command`, and `tier:*` before promoting).
-- **Recurrence-only / monitor dispositions** — keep the issue out of `Todo` / `ai:agent-ready` and leave it monitored without comment churn unless its `Review again when` trigger has fired, new evidence invalidates the disposition, or the operator explicitly names it.
-- **Answered holds** — process answered holds first (above) and refresh the receipt when the disposition changes.
-- **Labels alone never hide tickets.** If a ticket carries a backlog-reviewed label without a valid receipt (missing `Disposition`, `Evidence`, or `Review again when`), triage it normally.
+- **`confirmed` work** — route straight to specification (steps 1–4 below: verify §5 sections, `Owned Paths`, `Verification Command`, and `tier:*` before promoting).
+- **`monitor` (recurrence-only) dispositions** — keep `Triage` as a zero-inbox: move monitored issues out of `Triage` into `Backlog`, keep them out of `Todo` / `ai:agent-ready`, and avoid comment churn unless their `Review again when` trigger has fired, new evidence invalidates the disposition, or the operator explicitly names them.
+- **Answered holds (`blocked`)** — process answered holds first (above) and post a refreshed `## Backlog Review Receipt` when the disposition changes.
+- **Labels alone never hide tickets.** If a ticket carries `backlog-reviewed` without a valid `## Backlog Review Receipt`, triage it normally (and `factory label-guard --apply` strips invalid `backlog-reviewed` labels mechanically).
 - **Dispatch eligibility stays independent.** A backlog review receipt or label never substitutes for §5 specification and never grants or blocks dispatch eligibility (`Todo` + `ai:agent-ready` + unassigned).
 
 For each issue in `Triage` state, plus any `Todo` issue that is missing the `ai:agent-ready` label **or carries it without actually satisfying §5** (see step 0 below):

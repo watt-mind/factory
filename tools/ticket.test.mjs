@@ -49,6 +49,7 @@ import {
   resolveRepoNameForFile,
   isLinearIssueKey,
   parseGithubRemoteSlug,
+  controlPlaneMismatchWarning,
   resolveControlPlaneTarget,
   resolveControlPlaneForList,
   summarizeTicketForList,
@@ -2469,6 +2470,61 @@ test("unit helpers: isLinearIssueKey, parseGithubRemoteSlug, normalizeTicketRef 
       repoFlag: "factory",
     }),
   ).toEqual({ kind: null, repoName: "factory" });
+
+  // controlPlaneMismatchWarning warns when a Linear key is used inside a
+  // control_plane: github repo without an explicit --repo override.
+  const mixedRepos = new Map([
+    [
+      "factory",
+      {
+        name: "factory",
+        path: "/srv/factory",
+        github: "watt-mind/factory",
+        controlPlane: "github",
+      },
+    ],
+    [
+      "legalease",
+      {
+        name: "legalease",
+        path: "/srv/legalease",
+        github: "watt-mind/legalease",
+        controlPlane: "linear",
+      },
+    ],
+  ]);
+  const mismatch = controlPlaneMismatchWarning({
+    ticketArg: "WM-1152",
+    cwd: "/srv/factory",
+    repos: mixedRepos,
+    repoFlag: null,
+  });
+  expect(mismatch).toContain("WM-1152");
+  expect(mismatch).toContain("control_plane: github");
+  expect(
+    controlPlaneMismatchWarning({
+      ticketArg: "WM-1152",
+      cwd: "/srv/factory",
+      repos: mixedRepos,
+      repoFlag: "factory",
+    }),
+  ).toBeNull();
+  expect(
+    controlPlaneMismatchWarning({
+      ticketArg: "GH-2486",
+      cwd: "/srv/factory",
+      repos: mixedRepos,
+      repoFlag: null,
+    }),
+  ).toBeNull();
+  expect(
+    controlPlaneMismatchWarning({
+      ticketArg: "WM-1152",
+      cwd: "/srv/legalease",
+      repos: mixedRepos,
+      repoFlag: null,
+    }),
+  ).toBeNull();
 
   expect(formatHelp()).toContain("Usage: factory ticket");
   expect(formatHelp("file")).toContain("--project");

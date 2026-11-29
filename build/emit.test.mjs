@@ -1472,3 +1472,34 @@ test("splitFrontmatter parses Prettier-wrapped multi-line YAML scalars", () => {
   expect(fm["argument-hint"]).toBe("[--dry-run] [--limit N]");
   expect(body.trim()).toBe("Body line.");
 });
+
+test("interactive commands and event-runtime scan prompts stay aligned on Backlog Review Receipt contract", () => {
+  const promptFiles = [
+    ["shared", "commands", "factory-sweep.md"],
+    ["shared", "commands", "factory-triage.md"],
+    ["shared", "commands", "factory-unblock.md"],
+    ["event-runtime", "agents", "sweep-scan.md"],
+    ["event-runtime", "agents", "triage-scan.md"],
+  ];
+
+  for (const rel of promptFiles) {
+    const text = readFileSync(path.join(ROOT, ...rel), "utf8");
+    expect(text).toContain("## Backlog Review Receipt");
+    expect(text).toContain("Disposition");
+    expect(text).toContain("Evidence");
+    expect(text).toContain("Review again when");
+    expect(text).toContain("Reviewed at");
+    expect(text).toMatch(/confirmed.*monitor.*blocked.*retired/);
+    expect(text).toMatch(/Labels alone never hide tickets/i);
+    expect(text).toMatch(/dispatch eligibility stays independent/i);
+  }
+
+  for (const rel of [
+    ["shared", "commands", "factory-triage.md"],
+    ["event-runtime", "agents", "triage-scan.md"],
+  ]) {
+    const text = readFileSync(path.join(ROOT, ...rel), "utf8");
+    expect(text).toContain("Backlog");
+    expect(text).toContain("zero-inbox");
+  }
+});

@@ -57,6 +57,26 @@ github`: GitHub Projects v2 owns the status, so enumerate the exact-titled
    coverage are required so concurrent scans of the same Linear data and
    `repoPin.sha` produce the same plan.
 
+### Backlog review receipts
+
+A valid receipt uses the canonical `## Backlog Review Receipt` block recording
+`Disposition` (`confirmed` | `monitor` | `blocked` | `retired`), `Evidence`,
+`Review again when`, and optional `Reviewed at: <YYYY-MM-DD> (<sha>)`. When
+multiple receipts exist, the newest receipt governs.
+
+- **`confirmed` work:** route directly to specification (`write-detail`,
+  `label-agent-ready`, or `needs-detail`) after verifying claims against `./repo`.
+- **`monitor` (recurrence-only) dispositions:** keep `Triage` as a zero-inbox —
+  monitored items belong parked in `Backlog`, never promoted to `Todo` /
+  `ai:agent-ready`. If one appears in `Triage` with an unfired trigger and no
+  invalidating evidence, do not promote it; emit `needs-detail` noting it should
+  remain parked in `Backlog` until its `Review again when` trigger fires.
+- **Labels alone never hide tickets:** a `backlog-reviewed` label without a
+  valid `## Backlog Review Receipt` is triaged normally.
+- **Dispatch eligibility stays independent:** a receipt or label never
+  substitutes for §5 specification and never grants or blocks dispatch
+  eligibility.
+
 ### Empty reads must be confirmed
 
 Zero nodes from the first complete read is not evidence of an empty backlog.

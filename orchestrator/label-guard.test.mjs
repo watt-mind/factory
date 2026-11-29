@@ -12,10 +12,12 @@
  */
 import { test, expect } from "bun:test";
 import {
+  backlogReviewReceiptGuard,
   demote,
   fetchReadyIssues,
   ownedPathsClosureGuard,
   readyPinGuard,
+  stripInvalidBacklogReviewed,
   main,
   templateGaps,
 } from "./label-guard.mjs";
@@ -323,4 +325,129 @@ test("detects missing Verification Command even with level 3 numbered Owned Path
 
 - \`orchestrator/owned-paths.mjs\``;
   expect(templateGaps(desc)).toEqual(["Verification Command"]);
+});
+
+test("backlogReviewReceiptGuard classifies valid, missing, invalid, and unreadable receipts", async () => {
+  const valid = await backlogReviewReceiptGuard(
+    { identifier: "CLNT-101", description: "" },
+    async () => [
+      {
+        createdAt: "2026-11-29T10:00:00Z",
+        body: `## Backlog Review Receipt
+- Disposition: monitor
+- Evidence: zero recurrences since PR #412
+- Review again when: >= 2 Sentry events in 7d
+- Reviewed at: 2026-11-29 (dba83ec0)`,
+      },
+    ],
+  );
+  expect(valid.status).toBe("valid");
+
+  const missing = await backlogReviewReceiptGuard(
+    { identifier: "CLNT-102", description: "" },
+    async () => [{ body: "looks fine" }],
+  );
+  expect(missing.status).toBe("missing");
+
+  const unreadable = await backlogReviewReceiptGuard(
+    { identifier: "CLNT-103", description: "" },
+    async () => {
+      throw new Error("tracker timeout");
+    },
+  );
+  expect(unreadable.status).toBe("unreadable");
+});
+
+test("stripInvalidBacklogReviewed removes backlog-reviewed with comment without touching Todo/ai:agent-ready", async () => {
+  const calls = [];
+  const fakeCp = {
+    async updateLabels(id, change) {
+      calls.push(["updateLabels", id, change]);
+    },
+    async comment(id, body) {
+      calls.push(["comment", id, body]);
+    },
+  };
+  await stripInvalidBacklogReviewed(
+    { identifier: "CLNT-200", title: "Bare label" },
+    { name: "legalease" },
+    {
+      status: "missing",
+      missingFields: ["Disposition", "Evidence", "Review again when"],
+      invalidDisposition: null,
+    },
+    true,
+    () => fakeCp,
+  );
+  expect(calls.length).toBe(2);
+  expect(calls[0]).toEqual([
+    "updateLabels",
+    "CLNT-200",
+    { remove: ["backlog-reviewed"] },
+  ]);
+  expect(calls[1][0]).toBe("comment");
+  expect(calls[1][2]).toContain("Labels alone never hide tickets");
+  expect(calls[1][2]).toContain("Dispatch eligibility");
+});
+
+test("main --apply strips invalid backlog-reviewed labels while preserving valid receipts", async () => {
+  const removed = [];
+  const commented = [];
+  const fakeCp = {
+    async listDispatchable() {
+      return [];
+    },
+    async listTickets() {
+      return [
+        {
+          identifier: "CLNT-301",
+          title: "Valid receipt",
+          description: "",
+          labels: [{ name: "backlog-reviewed" }],
+        },
+        {
+          identifier: "CLNT-302",
+          title: "Missing receipt",
+          description: "",
+          labels: [{ name: "backlog-reviewed" }],
+        },
+      ];
+    },
+    async listComments(id) {
+      if (id === "CLNT-301") {
+        return [
+          {
+            createdAt: "2026-11-29T10:00:00Z",
+            body: `## Backlog Review Receipt
+- Disposition: monitor
+- Evidence: verified on origin/develop
+- Review again when: recurrence reported`,
+          },
+        ];
+      }
+      return [];
+    },
+    async updateLabels(id, change) {
+      removed.push([id, change]);
+    },
+    async comment(id, body) {
+      commented.push([id, body]);
+    },
+  };
+
+  await main(["--repo", "legalease", "--apply"], {
+    resolveControlPlane: () => fakeCp,
+    resolveRepos: () => [
+      {
+        name: "legalease",
+        team: "CLNT",
+        project: "Legalease",
+        path: "/tmp/legalease",
+      },
+    ],
+  });
+
+  expect(removed).toEqual([["CLNT-302", { remove: ["backlog-reviewed"] }]]);
+  expect(commented.length).toBe(1);
+  expect(commented[0][0]).toBe("CLNT-302");
 });
