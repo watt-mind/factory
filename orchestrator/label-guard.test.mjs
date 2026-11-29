@@ -494,3 +494,41 @@ test("templateGaps aligns with parseVerificationSpec for embedded commands, gene
     "Incomplete Manual Verification",
   );
 });
+
+test("ownedPathsBreadthGaps allows explicitly explained broad scope while keeping unexplained broad and missing/malformed distinct (GH-2502)", () => {
+  const explainedExclusive = `## Owned Paths
+- \`legalease/main/templates/**\`
+- **Broad scope:** exclusive — template-wide accessibility update across all case pages
+
+## Verification Command
+\`pytest legalease/main/tests/test_templates.py\``;
+  expect(ownedPathsBreadthGaps(explainedExclusive)).toEqual([]);
+  expect(templateGaps(explainedExclusive)).toEqual([]);
+
+  const explainedRepoExclusive = `## Owned Paths
+- \`**\`
+- **Broad scope:** repo-exclusive — repo-wide formatter upgrade touching all modules
+
+## Verification Command
+\`bun run format:check && bun run lint\``;
+  expect(ownedPathsBreadthGaps(explainedRepoExclusive)).toEqual([]);
+  expect(templateGaps(explainedRepoExclusive)).toEqual([]);
+
+  const unexplainedBroad = `## Owned Paths
+- \`legalease/main/templates/**\`
+
+## Verification Command
+\`pytest legalease/main/tests/test_templates.py\``;
+  const unexplainedGaps = ownedPathsBreadthGaps(unexplainedBroad);
+  expect(unexplainedGaps).toHaveLength(1);
+  expect(unexplainedGaps[0]).toContain("Broad scope:");
+
+  // Missing/malformed Owned Paths stays distinct in templateGaps, not breadthGaps
+  const missingOwned = `## Problem & Context
+Missing owned paths.
+
+## Verification Command
+\`bun test orchestrator/owned-paths.test.mjs\``;
+  expect(ownedPathsBreadthGaps(missingOwned)).toEqual([]);
+  expect(templateGaps(missingOwned)).toEqual(["Owned Paths"]);
+});

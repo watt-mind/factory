@@ -167,12 +167,21 @@ for (const repo of repos) {
       c.yellow(`\n  Owned Paths lock contention (serializing parallel slots):`),
     );
     for (const b of s.contention.slice(0, 8)) {
-      const broadTag = b.broadPaths?.length
-        ? c.red(` [broad: ${b.broadPaths.join(", ")}]`)
-        : "";
+      let scopeTag = "";
+      if (b.exclusiveMode === "repo-exclusive") {
+        scopeTag = c.cyan(
+          ` [repo-exclusive${b.rationale ? `: ${b.rationale}` : ""}]`,
+        );
+      } else if (b.exclusiveMode === "exclusive") {
+        scopeTag = c.cyan(
+          ` [exclusive: ${b.broadPaths.join(", ")}${b.rationale ? ` — ${b.rationale}` : ""}]`,
+        );
+      } else if (b.broadPaths?.length) {
+        scopeTag = c.red(` [broad (unexplained): ${b.broadPaths.join(", ")}]`);
+      }
       const stateTag = b.state === "in_progress" ? "running" : "ready";
       console.log(
-        `    ${b.identifier.padEnd(10)} (${stateTag}) collides with ${b.collidesWith.join(", ")}${broadTag}`,
+        `    ${b.identifier.padEnd(10)} (${stateTag}) collides with ${b.collidesWith.join(", ")}${scopeTag}`,
       );
     }
   }

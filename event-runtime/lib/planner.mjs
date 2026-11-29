@@ -13,7 +13,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 
 import {
-  effectiveOwnedPaths,
+  analyzeOwnedPathsScope,
   globToRegExp,
   hardPathConflicts,
   isMatchEverythingGlob,
@@ -1192,6 +1192,8 @@ function sortUnique(values) {
 function evidenceTicket(ticket, ticketId) {
   const description = ticket?.description ?? "";
   const parsed = parseOwnedPaths(description);
+  const scope = analyzeOwnedPathsScope(description);
+  const hasMatchEverything = parsed.some((glob) => isMatchEverythingGlob(glob));
   return {
     id: ticketId,
     state: ticket?.state?.name ?? null,
@@ -1206,11 +1208,22 @@ function evidenceTicket(ticket, ticketId) {
         .map((label) => label?.name)
         .filter(Boolean),
     ),
-    ownedPaths: effectiveOwnedPaths(description),
-    // A parsed `**/*` is no more bounded than the synthetic `**` used for a
-    // missing section. Both must refuse before collision checks.
+    ownedPaths: scope.collisionPaths,
+    // Missing/malformed Owned Paths and unexplained `**`/`**/*` remain refused.
+    // An explicitly explained broad scope (`- **Broad scope:** exclusive |
+    // repo-exclusive — <rationale>`) is accepted and locked exclusively.
     ownedPathsParsed:
-      parsed.length > 0 && !parsed.some((glob) => isMatchEverythingGlob(glob)),
+      parsed.length > 0 &&
+      (!hasMatchEverything || scope.kind === "broad_explained"),
+    ownedPathsScopeKind: scope.kind,
+    broadScope:
+      scope.kind === "broad_explained"
+        ? {
+            mode: scope.exclusiveMode,
+            rationale: scope.rationale,
+            broadPaths: scope.broadPaths,
+          }
+        : null,
     descriptionHash: hashJson(description),
     // WM-879: github-plane trust facts. `controlPlaneKind` is undefined for
     // every other plane (Linear, memory), which is what keeps the gates
@@ -1283,12 +1296,24 @@ export function ticketModelTier(labels) {
 function evidenceInFlight(issue) {
   const description = issue.description ?? "";
   const parsed = parseOwnedPaths(description);
+  const scope = analyzeOwnedPathsScope(description);
+  const hasMatchEverything = parsed.some((glob) => isMatchEverythingGlob(glob));
   return {
     id: issue.identifier,
     descriptionHash: hashJson(description),
-    ownedPaths: effectiveOwnedPaths(description),
+    ownedPaths: scope.collisionPaths,
     ownedPathsParsed:
-      parsed.length > 0 && !parsed.some((glob) => isMatchEverythingGlob(glob)),
+      parsed.length > 0 &&
+      (!hasMatchEverything || scope.kind === "broad_explained"),
+    ownedPathsScopeKind: scope.kind,
+    broadScope:
+      scope.kind === "broad_explained"
+        ? {
+            mode: scope.exclusiveMode,
+            rationale: scope.rationale,
+            broadPaths: scope.broadPaths,
+          }
+        : null,
   };
 }
 
@@ -1742,9 +1767,59 @@ export function worktreeDispatchAutoEligibility(
     .map(evidenceInFlight);
   const collisionMode = policyOwnedPathsCollision(configRoot, configSnapshot);
   evidence.checks.owned_paths_collision_mode = collisionMode;
+
+  // Enforce explicit exclusive ownership for explained broad scopes even when
+  // normal narrow collision mode is advisory, so repo-exclusive and
+  // scope-exclusive tickets never race with overlapping work.
+  const inFlightRepoExclusive = evidence.inFlight.find(
+    (issue) => issue.broadScope?.mode === "repo-exclusive",
+  );
+  if (inFlightRepoExclusive) {
+    evidence.checks.owned_paths_disjoint = false;
+    return refusal(
+      "broad_scope_exclusive_overlap",
+      evidence,
+      "noop",
+      `in-flight ticket ${inFlightRepoExclusive.id} holds a repo-exclusive lock (${inFlightRepoExclusive.broadScope.rationale})`,
+    );
+  }
+  if (
+    evidence.ticket.broadScope?.mode === "repo-exclusive" &&
+    evidence.inFlight.length > 0
+  ) {
+    evidence.checks.owned_paths_disjoint = false;
+    const holders = evidence.inFlight.map((issue) => issue.id).join(", ");
+    return refusal(
+      "broad_scope_exclusive_overlap",
+      evidence,
+      "noop",
+      `repo-exclusive ticket ${evidence.ticket.id} must wait for in-flight lock-holder(s): ${holders}`,
+    );
+  }
+
   const inFlightPaths = evidence.inFlight.flatMap((issue) => issue.ownedPaths);
   if (pathsCollide(evidence.ticket.ownedPaths, inFlightPaths)) {
     evidence.checks.owned_paths_disjoint = false;
+    const overlappingHolders = evidence.inFlight.filter((issue) =>
+      pathsCollide(evidence.ticket.ownedPaths, issue.ownedPaths),
+    );
+    const exclusiveHolder = overlappingHolders.find(
+      (issue) => issue.broadScope?.mode,
+    );
+    if (evidence.ticket.broadScope?.mode || exclusiveHolder) {
+      const holder = exclusiveHolder ?? overlappingHolders[0];
+      const mode =
+        exclusiveHolder?.broadScope?.mode ?? evidence.ticket.broadScope.mode;
+      const rationale =
+        exclusiveHolder?.broadScope?.rationale ??
+        evidence.ticket.broadScope.rationale;
+      return refusal(
+        "broad_scope_exclusive_overlap",
+        evidence,
+        "noop",
+        `${mode} broad scope overlaps lock-holder ${holder.id} (${rationale})`,
+      );
+    }
     if (collisionMode !== "advisory")
       return refusal("owned_paths_overlap", evidence);
     // Advisory: name every overlapping claim and who holds it, so the proposal

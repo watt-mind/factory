@@ -32,7 +32,7 @@ import {
   latestBacklogReviewReceipt,
 } from "../lib/backlog-review-receipt.mjs";
 import {
-  broadOwnedPaths,
+  analyzeOwnedPathsScope,
   duplicateOwnedPathsSections,
   parseOwnedPaths,
   parseVerificationSpec,
@@ -133,19 +133,25 @@ export function repoClosureAllowGlobs(repo) {
 }
 
 /**
- * Flag overly broad Owned Paths entries (globs/directories outside repo
+ * Flag unexplained broad Owned Paths entries (globs/directories outside repo
  * closure allowlist) and duplicate `## Owned Paths` headings (which union old
  * broad globs when respec'd via append).
+ *
+ * Tickets with an explicitly explained broad scope (`- **Broad scope:**
+ * exclusive | repo-exclusive — <rationale>`) are NOT blocked by width alone;
+ * dispatch enforces exclusive ownership over that scope or repository instead.
+ * Missing/malformed Owned Paths remain distinct and are handled by `templateGaps`.
  */
 export function ownedPathsBreadthGaps(description = "", repo = null) {
   const gaps = [];
-  const broad = broadOwnedPaths(description, {
+  const scope = analyzeOwnedPathsScope(description, {
     allowGlobs: repoClosureAllowGlobs(repo),
   });
-  if (broad.length) {
-    gaps.push(
-      `Broad Owned Paths (blocks parallel dispatch — narrow to concrete files): ${broad.join(", ")}`,
-    );
+  if (scope.kind === "broad_unexplained") {
+    const detail = scope.declaration.diagnostic
+      ? `${scope.declaration.diagnostic}; paths: ${scope.broadPaths.join(", ")}`
+      : `Broad Owned Paths without explicit exclusive rationale — narrow to concrete files or declare \`- **Broad scope:** exclusive | repo-exclusive — <rationale>\`: ${scope.broadPaths.join(", ")}`;
+    gaps.push(detail);
   }
   const dupCount = duplicateOwnedPathsSections(description);
   if (dupCount) {

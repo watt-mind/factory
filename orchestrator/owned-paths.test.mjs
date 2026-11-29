@@ -12,11 +12,14 @@ import { test, expect } from "bun:test";
 const expectEqual = (a, b, msg) => expect(a, msg).toEqual(b);
 const expectTrue = (v, msg) => expect(v, msg).toBeTruthy();
 import {
+  analyzeOwnedPathsScope,
   broadOwnedPaths,
   duplicateOwnedPathsSections,
+  effectiveCollisionPaths,
   hardPathConflicts,
   isBroadOwnedPath,
   ownedPathsContention,
+  parseBroadOwnedPathsDeclaration,
   pathOverlaps,
   parseOwnedPaths,
   parseVerificationCommand,
@@ -188,6 +191,10 @@ test("broadOwnedPaths, duplicateOwnedPathsSections, and ownedPathsContention det
   expectEqual(contention[0], {
     identifier: "CLNT-1",
     state: "in_progress",
+    scopeKind: "broad_unexplained",
+    exclusiveMode: null,
+    broadExplained: false,
+    rationale: null,
     broadPaths: ["backend/services/**"],
     collidesWith: ["CLNT-2", "CLNT-3"],
   });
@@ -1144,4 +1151,112 @@ test("parseManualVerificationOutcome and diagnoseVerificationCommandExecution (G
     output: "AssertionError: expected 200 to equal 500",
   });
   expect(assertionFail).toBeNull();
+});
+
+test("broad Owned Paths exclusive dispatch route: broad-only eligible, broad collision, narrow concurrency, and distinct missing/malformed (GH-2502)", () => {
+  const scopeExclusiveDesc = `## Owned Paths
+- \`legalease/main/templates/**\`
+- **Broad scope:** exclusive — cross-cutting mobile accessibility template migration
+`;
+  const repoExclusiveDesc = `## Owned Paths
+- \`**\`
+- **Broad scope:** repo-exclusive — repository-wide lint and formatter migration
+`;
+  const narrowOverlapDesc = `## Owned Paths
+- \`legalease/main/templates/case_detail.html\`
+`;
+  const narrowDisjointDesc = `## Owned Paths
+- \`legalease/billing/invoice.py\`
+`;
+  const narrowDisjoint2Desc = `## Owned Paths
+- \`legalease/auth/views.py\`
+`;
+  const missingDesc = `## Problem & Context
+No owned paths at all.`;
+
+  // 1. Parsing & classification keeps all 4 states distinct
+  const scopeAnalysis = analyzeOwnedPathsScope(scopeExclusiveDesc);
+  expect(scopeAnalysis.kind).toBe("broad_explained");
+  expect(scopeAnalysis.exclusiveMode).toBe("exclusive");
+  expect(scopeAnalysis.paths).toEqual(["legalease/main/templates/**"]);
+  expect(scopeAnalysis.collisionPaths).toEqual(["legalease/main/templates/**"]);
+  expect(scopeAnalysis.rationale).toContain("mobile accessibility");
+
+  const repoAnalysis = analyzeOwnedPathsScope(repoExclusiveDesc);
+  expect(repoAnalysis.kind).toBe("broad_explained");
+  expect(repoAnalysis.exclusiveMode).toBe("repo-exclusive");
+  expect(repoAnalysis.collisionPaths).toEqual(["**"]);
+  expect(effectiveCollisionPaths(repoExclusiveDesc)).toEqual(["**"]);
+
+  const missingAnalysis = analyzeOwnedPathsScope(missingDesc);
+  expect(missingAnalysis.kind).toBe("missing_or_malformed");
+  expect(missingAnalysis.collisionPaths).toEqual([]);
+
+  const badRationale = parseBroadOwnedPathsDeclaration(
+    "## Owned Paths\n- `src/**`\n- **Broad scope:** exclusive — TBD\n",
+  );
+  expect(badRationale.declared).toBe(true);
+  expect(badRationale.valid).toBe(false);
+  expect(badRationale.diagnostic).toContain("concrete rationale");
+
+  // 2. Broad-only eligible when no colliding work is in flight
+  const broadCandidate = {
+    identifier: "CLNT-100",
+    description: scopeExclusiveDesc,
+  };
+  const repoCandidate = {
+    identifier: "CLNT-101",
+    description: repoExclusiveDesc,
+  };
+  expect(nextDispatchable([broadCandidate], [])?.identifier).toBe("CLNT-100");
+  expect(nextDispatchable([repoCandidate], [])?.identifier).toBe("CLNT-101");
+
+  // 3. Broad collision:
+  //    - scope-exclusive collides with overlapping narrow ticket, allows disjoint narrow ticket
+  const narrowOverlap = {
+    identifier: "CLNT-102",
+    description: narrowOverlapDesc,
+  };
+  const narrowDisjoint = {
+    identifier: "CLNT-103",
+    description: narrowDisjointDesc,
+  };
+  const narrowDisjoint2 = {
+    identifier: "CLNT-104",
+    description: narrowDisjoint2Desc,
+  };
+  expect(
+    nextDispatchable([narrowOverlap, narrowDisjoint], [broadCandidate])
+      ?.identifier,
+  ).toBe("CLNT-103");
+  expect(nextDispatchable([broadCandidate], [narrowOverlap])).toBeUndefined();
+  expect(nextDispatchable([broadCandidate], [narrowDisjoint])?.identifier).toBe(
+    "CLNT-100",
+  );
+
+  //    - repo-exclusive waits when ANY ticket is in flight, and blocks ALL others while running
+  expect(nextDispatchable([repoCandidate], [narrowDisjoint])).toBeUndefined();
+  expect(
+    nextDispatchable([narrowDisjoint, narrowDisjoint2], [repoCandidate]),
+  ).toBeUndefined();
+
+  // 4. Normal narrow concurrency remains unaffected
+  expect(
+    nextDispatchable([narrowDisjoint2], [narrowDisjoint])?.identifier,
+  ).toBe("CLNT-104");
+
+  // 5. Lock-holder diagnostics distinguish exclusive, repo-exclusive, and unexplained broad
+  const contention = ownedPathsContention(
+    [broadCandidate],
+    [narrowOverlap, narrowDisjoint],
+  );
+  expect(contention).toHaveLength(1);
+  expect(contention[0]).toMatchObject({
+    identifier: "CLNT-100",
+    state: "in_progress",
+    scopeKind: "broad_explained",
+    exclusiveMode: "exclusive",
+    broadExplained: true,
+    collidesWith: ["CLNT-102"],
+  });
 });
