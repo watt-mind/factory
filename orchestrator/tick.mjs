@@ -40,8 +40,8 @@ import {
 import { loadControlPlane } from "../lib/control-plane/index.mjs";
 import { ticketFileName, ticketSlug } from "../lib/ticket-slug.mjs";
 import {
+  analyzeOwnedPathsScope,
   parseOwnedPaths,
-  effectiveOwnedPaths,
   pathsCollide,
 } from "./owned-paths.mjs";
 import { openBlockers } from "./blockers.mjs";
@@ -486,19 +486,31 @@ export async function main(argv = process.argv.slice(2)) {
    * releases its dependents on the next refill, no sweep needed.
    */
   function selectable(state, excludeIds, limit) {
-    const busy = state.inProgress.flatMap((i) =>
-      effectiveOwnedPaths(i.description ?? ""),
+    const inFlightScopes = state.inProgress.map((i) =>
+      analyzeOwnedPathsScope(i.description ?? ""),
     );
+    let repoLocked = inFlightScopes.some(
+      (sc) => sc.exclusiveMode === "repo-exclusive",
+    );
+    const busy = inFlightScopes.flatMap((sc) => sc.collisionPaths);
     const out = [];
     for (const t of state.ready) {
       if (out.length >= limit) break;
+      if (repoLocked) break;
       if (excludeIds.has(t.identifier)) continue;
       if (ONE && t.identifier !== ONE) continue;
       if (openBlockers(t).length) continue;
-      const own = effectiveOwnedPaths(t.description ?? "");
-      if (pathsCollide(own, busy)) continue;
-      out.push({ ...t, own });
-      busy.push(...own);
+      const scope = analyzeOwnedPathsScope(t.description ?? "");
+      if (scope.exclusiveMode === "repo-exclusive") {
+        if (state.inProgress.length > 0 || out.length > 0) continue;
+        out.push({ ...t, own: scope.collisionPaths });
+        busy.push(...scope.collisionPaths);
+        repoLocked = true;
+        continue;
+      }
+      if (pathsCollide(scope.collisionPaths, busy)) continue;
+      out.push({ ...t, own: scope.collisionPaths });
+      busy.push(...scope.collisionPaths);
     }
     return out;
   }

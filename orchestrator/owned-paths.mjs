@@ -82,6 +82,15 @@ export function matchingTicketSections(description = "", matchesHeading) {
  * use `effectiveOwnedPaths`, which turns that into "collides with
  * everything" rather than "not dispatchable".
  */
+const BROAD_SCOPE_LINE_RE =
+  /^(?:[-*]\s+)?(?:\*\*)?(?:Broad\s+scope|Exclusive\s+scope|Scope\s+rationale)(?:\*\*)?\s*:?\s*(?:\*\*)?\s*:?\s*(.+)$/i;
+
+const BROAD_SCOPE_VALUE_RE =
+  /^(repo(?:sitory)?[- ]exclusive|scope[- ]exclusive|exclusive)(?:\s*(?:—|–|-|:)\s*(.+))?$/i;
+
+const BROAD_SCOPE_PLACEHOLDER_RE =
+  /^(?:tbd|todo|none|n\/a|broad|wide|needed|required|yes)\.?$/i;
+
 export function parseOwnedPaths(description = "") {
   const sections = matchingTicketSections(description, (heading) =>
     /\bOwned Paths\b/i.test(heading),
@@ -110,6 +119,7 @@ export function parseOwnedPaths(description = "") {
       out.push(line);
       continue;
     }
+    if (BROAD_SCOPE_LINE_RE.test(line)) continue;
     if (/^[-*]\s+/.test(line)) {
       out.push(line.replace(/^[-*]\s*/, ""));
       continue;
@@ -205,6 +215,141 @@ export function broadOwnedPaths(description = "", opts = {}) {
   return parseOwnedPaths(description).filter((p) => isBroadOwnedPath(p, opts));
 }
 
+/**
+ * Parse an explicit broad-scope declaration inside `## Owned Paths` (or an
+ * explicit `## Broad Scope` section):
+ *   - **Broad scope:** exclusive — <rationale>
+ *   - **Broad scope:** repo-exclusive — <rationale>
+ */
+export function parseBroadOwnedPathsDeclaration(description = "") {
+  const sections = matchingTicketSections(
+    description,
+    (heading) =>
+      /\bOwned\s+Paths\b/i.test(heading) || /\bBroad\s+Scope\b/i.test(heading),
+  );
+  let declared = false;
+  let lastDiagnostic = null;
+
+  for (const section of sections) {
+    let inFence = false;
+    for (const raw of String(section.body ?? "").split("\n")) {
+      if (/^\s*```/.test(raw)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const line = raw.trim();
+      if (!line) continue;
+      const match = BROAD_SCOPE_LINE_RE.exec(line);
+      if (!match) continue;
+      declared = true;
+      const rest = (match[1] ?? "").trim();
+      const valMatch = BROAD_SCOPE_VALUE_RE.exec(rest);
+      if (!valMatch) {
+        lastDiagnostic =
+          "Broad scope declaration must specify `exclusive` or `repo-exclusive` followed by a rationale (e.g. `- **Broad scope:** exclusive — <why broad scope is required>`)";
+        continue;
+      }
+      const rawMode = valMatch[1].toLowerCase();
+      const mode = rawMode.startsWith("repo") ? "repo-exclusive" : "exclusive";
+      const rationale = (valMatch[2] ?? "").trim();
+      if (
+        !rationale ||
+        rationale.length < 6 ||
+        BROAD_SCOPE_PLACEHOLDER_RE.test(rationale)
+      ) {
+        lastDiagnostic = `Broad scope (${mode}) requires a concrete rationale explaining why narrower file-level paths are not feasible`;
+        continue;
+      }
+      return {
+        declared: true,
+        valid: true,
+        mode,
+        rationale,
+        diagnostic: null,
+      };
+    }
+  }
+
+  return {
+    declared,
+    valid: false,
+    mode: null,
+    rationale: null,
+    diagnostic: lastDiagnostic,
+  };
+}
+
+/**
+ * Classify a ticket's Owned Paths scope into four distinct states:
+ * - `missing_or_malformed`: no parseable Owned Paths (distinct from broad scope)
+ * - `narrow`: concrete file paths (or repo closure-allowlisted globs) only
+ * - `broad_explained`: broad path(s) paired with an explicit valid Broad scope
+ *   declaration (`exclusive` for the declared scope, or `repo-exclusive` for
+ *   the entire repository)
+ * - `broad_unexplained`: broad path(s) without a valid Broad scope declaration
+ */
+export function analyzeOwnedPathsScope(
+  description = "",
+  { allowGlobs = [] } = {},
+) {
+  const paths = parseOwnedPaths(description);
+  const declaration = parseBroadOwnedPathsDeclaration(description);
+  if (!paths.length) {
+    return {
+      kind: "missing_or_malformed",
+      paths: [],
+      broadPaths: [],
+      declaration,
+      exclusiveMode: null,
+      collisionPaths: [],
+      rationale: null,
+    };
+  }
+  const broadPaths = paths.filter((p) => isBroadOwnedPath(p, { allowGlobs }));
+  if (!broadPaths.length) {
+    return {
+      kind: "narrow",
+      paths,
+      broadPaths: [],
+      declaration,
+      exclusiveMode: null,
+      collisionPaths: paths,
+      rationale: null,
+    };
+  }
+  if (declaration.valid) {
+    const exclusiveMode = declaration.mode;
+    return {
+      kind: "broad_explained",
+      paths,
+      broadPaths,
+      declaration,
+      exclusiveMode,
+      collisionPaths: exclusiveMode === "repo-exclusive" ? ["**"] : paths,
+      rationale: declaration.rationale,
+    };
+  }
+  return {
+    kind: "broad_unexplained",
+    paths,
+    broadPaths,
+    declaration,
+    exclusiveMode: null,
+    collisionPaths: paths,
+    rationale: null,
+  };
+}
+
+/**
+ * Return the collision lock scope for a ticket: `["**"]` for an explicitly
+ * explained `repo-exclusive` broad scope, parsed paths for narrow or
+ * scope-exclusive tickets, and `[]` for missing/malformed Owned Paths.
+ */
+export function effectiveCollisionPaths(description = "", opts = {}) {
+  return analyzeOwnedPathsScope(description, opts).collisionPaths;
+}
+
 /** Count `## Owned Paths` headings when duplicated (> 1), else 0. */
 export function duplicateOwnedPathsSections(description = "") {
   const count = matchingTicketSections(description, (heading) =>
@@ -215,36 +360,47 @@ export function duplicateOwnedPathsSections(description = "") {
 
 /**
  * Summarize lock contention between running (`inProgress`) and `ready` tickets.
- * Returns blockers sorted by how many ready tickets they collide with.
+ * Returns blockers sorted by how many ready tickets they collide with, keeping
+ * explained exclusive/repo-exclusive locks distinct from unexplained broad
+ * paths and missing/malformed Owned Paths.
  */
 export function ownedPathsContention(
   inProgress = [],
   ready = [],
   { allowGlobs = [] } = {},
 ) {
+  const analyze = (t, state) => {
+    const scope = analyzeOwnedPathsScope(t.description ?? "", { allowGlobs });
+    return {
+      identifier: t.identifier,
+      title: t.title ?? "",
+      state,
+      scope,
+      paths: scope.collisionPaths,
+    };
+  };
+
   const active = [
-    ...inProgress.map((t) => ({
-      identifier: t.identifier,
-      title: t.title ?? "",
-      state: "in_progress",
-      paths: effectiveOwnedPaths(t.description ?? ""),
-    })),
-    ...ready.map((t) => ({
-      identifier: t.identifier,
-      title: t.title ?? "",
-      state: "ready",
-      paths: effectiveOwnedPaths(t.description ?? ""),
-    })),
+    ...inProgress.map((t) => analyze(t, "in_progress")),
+    ...ready.map((t) => analyze(t, "ready")),
   ].filter((t) => t.paths.length > 0);
+
+  const readyAnalyzed = ready.map((t) => analyze(t, "ready"));
 
   const blockers = [];
   for (const holder of active) {
     const colliding = [];
-    for (const target of ready) {
+    for (const target of readyAnalyzed) {
       if (target.identifier === holder.identifier) continue;
-      const targetPaths = effectiveOwnedPaths(target.description ?? "");
-      if (!targetPaths.length) continue;
-      if (pathsCollide(holder.paths, targetPaths)) {
+      const holderRepoExclusive =
+        holder.scope.exclusiveMode === "repo-exclusive";
+      const targetRepoExclusive =
+        target.scope.exclusiveMode === "repo-exclusive";
+      const collides =
+        holderRepoExclusive ||
+        targetRepoExclusive ||
+        (target.paths.length > 0 && pathsCollide(holder.paths, target.paths));
+      if (collides) {
         colliding.push(target.identifier);
       }
     }
@@ -252,9 +408,11 @@ export function ownedPathsContention(
       blockers.push({
         identifier: holder.identifier,
         state: holder.state,
-        broadPaths: holder.paths.filter((p) =>
-          isBroadOwnedPath(p, { allowGlobs }),
-        ),
+        scopeKind: holder.scope.kind,
+        exclusiveMode: holder.scope.exclusiveMode,
+        broadExplained: holder.scope.kind === "broad_explained",
+        rationale: holder.scope.rationale,
+        broadPaths: holder.scope.broadPaths,
         collidesWith: colliding,
       });
     }
@@ -1429,9 +1587,38 @@ export function formatOwnedPathClosureGaps(gaps = []) {
  * `candidates` are queue-ordered (priority asc, createdAt asc); `inFlight` is
  * whatever is actually running at this instant — re-read at every claim, never
  * computed once per batch, because rolling dispatch changes it continuously.
+ *
+ * Honors explicit exclusive ownership:
+ * - A `repo-exclusive` ticket runs only when `inFlight` is empty, and while
+ *   running blocks all other candidates.
+ * - A scope-`exclusive` broad ticket collides with anything overlapping its
+ *   declared globs while allowing disjoint narrow tickets to run in parallel.
+ * - Missing/malformed `ownedPaths` stay empty (`[]`) and never silently lock
+ *   the repository.
  */
 export function nextDispatchable(candidates, inFlight) {
-  const scope = (t) => (t.ownedPaths?.length ? t.ownedPaths : []);
-  const busy = inFlight.flatMap(scope);
-  return candidates.find((t) => !pathsCollide(scope(t), busy));
+  const resolve = (t) => {
+    const analyzed =
+      typeof t.description === "string"
+        ? analyzeOwnedPathsScope(t.description)
+        : null;
+    const exclusiveMode =
+      t.exclusiveMode ?? t.broadScope?.mode ?? analyzed?.exclusiveMode ?? null;
+    const paths = t.ownedPaths?.length
+      ? exclusiveMode === "repo-exclusive"
+        ? ["**"]
+        : t.ownedPaths
+      : (analyzed?.collisionPaths ?? []);
+    return { paths, repoExclusive: exclusiveMode === "repo-exclusive" };
+  };
+
+  const inFlightInfo = inFlight.map(resolve);
+  if (inFlightInfo.some((i) => i.repoExclusive)) return undefined;
+  const busy = inFlightInfo.flatMap((i) => i.paths);
+
+  return candidates.find((t) => {
+    const info = resolve(t);
+    if (info.repoExclusive) return inFlight.length === 0;
+    return !pathsCollide(info.paths, busy);
+  });
 }

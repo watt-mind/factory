@@ -48,6 +48,11 @@ Accept manual-only verification at promotion only when the assigned lane or name
 
 **`Owned Paths` is the concurrency key, so tight globs beat convenient ones.** It is the set the ticket may modify, and the dispatcher refuses to run two tickets whose sets intersect. `app/**` blocks every other ticket in the repo; `app/services/api.ts` + `app/services/__tests__/*` blocks almost nothing. Over-broad paths don't just risk scope creep — they serialize the factory.
 
+When a well-specified ticket genuinely requires a broad glob, directory, or repository-wide sweep that cannot be narrowed to concrete files, do not let width alone block it: keep the broad path(s) in `## Owned Paths` and add an explicit broad-scope declaration line:
+
+- `- **Broad scope:** exclusive — <concrete rationale>` (holds exclusive ownership over the declared scope; overlapping tickets wait, disjoint narrow tickets still run in parallel), or
+- `- **Broad scope:** repo-exclusive — <concrete rationale>` (holds exclusive ownership over the entire repository; waits until no other ticket is in flight and blocks all other tickets while running).
+
 Include the test files and the docs the change will touch. A path the agent needs but doesn't own means it stops and blocks. Author `Owned Paths` as parser-safe bullets — one repo-relative path or glob per bullet; never use comma-separated lists, which are silently dropped.
 
 **Generated outputs must be owned with their source.** When a source path has generated copies, every ticket that may edit that source must include those generated outputs in `Owned Paths`; otherwise verification can require changes the implementing agent is forbidden to make. In this repo, owning any path under `shared/` therefore also requires owning `dist/**`, `plugins/core/**`, and `event-runtime/pins.json`, because `bun build/emit.mjs --check` and the runtime pin check verify both generated trees and the harness pins; similarly, `agents/X.md` pairs with `X.json`, and `agents/*.json|*.view.json` pairs with `event-runtime/lib/registry.test.mjs`. Apply the same rule to any other source-to-generated-output relationship you discover while specifying a ticket.
