@@ -35,6 +35,7 @@ import {
   broadOwnedPaths,
   duplicateOwnedPathsSections,
   parseOwnedPaths,
+  parseVerificationSpec,
   ticketSections,
   ownedPathsClosureGaps,
   readPinManifestRequirements,
@@ -92,23 +93,30 @@ export function templateGaps(description = "") {
   if (!parseOwnedPaths(description).length && !ownedNA)
     gaps.push("Owned Paths");
 
-  // "Evidence Required" / "Evidence line" is the accepted non-code substitute
-  // for a Verification Command (linear.md §5's non-code-work exception).
-  // Requires more than the bare word "evidence" -- a bug ticket's
-  // "## Production evidence" (proof the bug is real) is not a verification
-  // method and must not satisfy this.
-  const verified = secs.some((s) => {
-    return (
-      (/\bverification\s+command\b/i.test(s.heading) ||
-        /\bevidence\b.*\b(required|line)\b/i.test(s.heading)) &&
-      // ticketSections leaves bodies untrimmed; a heading followed only by
-      // blank lines is still a gap.
-      s.body.trim().length > 0
+  // Verification uses the same shared parser/contract as promotion validation
+  // and dispatch/handoff preflight (`parseVerificationSpec`), so a ticket
+  // cannot pass label-guard and then fail dispatch for an unparseable,
+  // embedded, generic, or incomplete verification section.
+  const verificationSpec = parseVerificationSpec(description);
+  if (!verificationSpec.ok) {
+    gaps.push(
+      verificationSpec.status === "missing_verification"
+        ? "Verification Command"
+        : `Verification Command: ${verificationSpec.diagnostic}`,
     );
-  });
-  if (!verified) gaps.push("Verification Command");
+  }
 
   return gaps;
+}
+
+/**
+ * Return the structured verification readiness finding for a ticket
+ * description, or null when the verification contract is satisfied.
+ */
+export function verificationReadinessGap(description = "") {
+  const spec = parseVerificationSpec(description);
+  if (spec.ok) return null;
+  return { status: spec.status, diagnostic: spec.diagnostic, spec };
 }
 
 /**

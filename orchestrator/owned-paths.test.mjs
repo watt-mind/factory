@@ -20,6 +20,9 @@ import {
   pathOverlaps,
   parseOwnedPaths,
   parseVerificationCommand,
+  parseVerificationSpec,
+  parseManualVerificationOutcome,
+  diagnoseVerificationCommandExecution,
   effectiveOwnedPaths,
   globToRegExp,
   globsOverlap,
@@ -998,4 +1001,147 @@ test("parseVerificationCommand: bare command line accepted, prose and missing se
     parseVerificationCommand("## Verification evidence\n`bun test`\n"),
     null,
   );
+});
+
+test("parseVerificationSpec: distinct diagnostics for absent, embedded, generic/vague, incomplete manual, and unavailable dependency (GH-2500)", () => {
+  // Absent verification
+  const missing = parseVerificationSpec("## Owned Paths\n- src/a.ts\n");
+  expect(missing.ok).toBe(false);
+  expect(missing.status).toBe("missing_verification");
+
+  // Command embedded outside a supported verification section
+  const embedded = parseVerificationSpec(`## Acceptance Criteria
+- [ ] Run \`bun test src/a.test.ts\` and confirm it passes.
+
+## Owned Paths
+- src/a.ts
+`);
+  expect(embedded.ok).toBe(false);
+  expect(embedded.status).toBe("embedded_outside_verification_section");
+  expect(embedded.embeddedCommands[0]).toEqual({
+    heading: "Acceptance Criteria",
+    command: "bun test src/a.test.ts",
+  });
+  expect(embedded.diagnostic).toContain(
+    "embedded outside a supported verification section",
+  );
+  expect(embedded.diagnostic).toContain("bun test src/a.test.ts");
+
+  // Generic substitute alone rejected; combined with targeted test accepted
+  const generic = parseVerificationSpec(
+    "## Verification Command\n```bash\ngit diff --check\n```\n",
+  );
+  expect(generic.ok).toBe(false);
+  expect(generic.status).toBe("generic_or_vague_verification");
+
+  const combined = parseVerificationSpec(
+    "## Verification Command\n```bash\nbun test src/a.test.ts && git diff --check\n```\n",
+  );
+  expect(combined.ok).toBe(true);
+  expect(combined.mode).toBe("command");
+
+  // Vague manual prose rejected
+  const vague = parseVerificationSpec(
+    "## Verification Command\nVerify manually in browser.\n",
+  );
+  expect(vague.ok).toBe(false);
+  expect(vague.status).toBe("generic_or_vague_verification");
+
+  // Numbered heading supported by shared parser
+  const numbered = parseVerificationSpec(
+    "### 3. Verification Command:\n`bun test src/a.test.ts`\n",
+  );
+  expect(numbered.ok).toBe(true);
+  expect(numbered.command).toBe("bun test src/a.test.ts");
+
+  // Valid structured Manual Verification (manual-only route)
+  const validManual = parseVerificationSpec(`## Owned Paths
+- app/styles/mobile.css
+
+## Manual Verification
+- **Setup:** Local dev server on iPhone 14 viewport (390x844), seeded demo account.
+- **Steps:** Open /dashboard, tap menu button, scroll to bottom.
+- **Pass criteria:** Header stays sticky without horizontal overflow or overlapping cards.
+- **Evidence:** Before/after mobile screenshots attached to the PR.
+`);
+  expect(validManual.ok).toBe(true);
+  expect(validManual.mode).toBe("manual");
+  expect(validManual.manual.complete).toBe(true);
+  expect(validManual.manual.missingFields).toEqual([]);
+
+  // Incomplete Manual Verification names missing fields
+  const incompleteManual = parseVerificationSpec(`## Manual Verification
+- **Setup:** Local dev server.
+- **Steps:** Open /dashboard.
+`);
+  expect(incompleteManual.ok).toBe(false);
+  expect(incompleteManual.status).toBe("incomplete_manual_verification");
+  expect(incompleteManual.manual.missingFields).toEqual([
+    "Pass criteria",
+    "Evidence",
+  ]);
+  expect(incompleteManual.diagnostic).toContain("Pass criteria, Evidence");
+
+  // Unavailable dependency reported explicitly
+  const unavailable = parseVerificationSpec(`## Manual Verification
+- **Setup:** Physical iOS device with Apple Pay sandbox card.
+- **Steps:** Complete checkout with Apple Pay.
+- **Pass criteria:** Receipt renders with transaction ID.
+- **Evidence:** Device screen recording.
+- **Unavailable dependency:** Requires physical iOS device with Apple Pay wallet not available in runner environment.
+`);
+  expect(unavailable.ok).toBe(false);
+  expect(unavailable.status).toBe("manual_dependency_unavailable");
+  expect(unavailable.diagnostic).toContain("physical iOS device");
+
+  // Command paired with explicit Manual Verification preserves command mode + manual metadata
+  const paired = parseVerificationSpec(`## Verification Command
+\`npx playwright test tests/checkout.spec.ts\`
+
+## Manual Verification
+- **Setup:** Staging checkout with demo card.
+- **Steps:** Submit form on mobile Safari.
+- **Pass criteria:** Confirmation banner visible above the fold.
+- **Evidence:** Screenshot attached to PR.
+`);
+  expect(paired.ok).toBe(true);
+  expect(paired.mode).toBe("command");
+  expect(paired.command).toBe("npx playwright test tests/checkout.spec.ts");
+  expect(paired.manual.complete).toBe(true);
+});
+
+test("parseManualVerificationOutcome and diagnoseVerificationCommandExecution (GH-2500)", () => {
+  expect(
+    parseManualVerificationOutcome(
+      "## Handoff\n- Manual verification: pass — attached 390px screenshot\n",
+    ),
+  ).toEqual({ outcome: "pass", evidence: "attached 390px screenshot" });
+  expect(
+    parseManualVerificationOutcome(
+      "- Manual verification: blocked — staging OAuth sandbox unreachable",
+    ),
+  ).toEqual({
+    outcome: "blocked",
+    evidence: "staging OAuth sandbox unreachable",
+  });
+  expect(parseManualVerificationOutcome("no manual line here")).toEqual({
+    outcome: null,
+    evidence: null,
+  });
+
+  // Unexecutable command (exit 127 / missing binary) vs normal failing test (exit 1)
+  const missingBin = diagnoseVerificationCommandExecution({
+    passed: false,
+    exitCode: 127,
+    output: "sh: 1: vitest: command not found",
+  });
+  expect(missingBin?.code).toBe("verification_command_unexecutable");
+  expect(missingBin?.detail).toContain("could not execute where verified");
+
+  const assertionFail = diagnoseVerificationCommandExecution({
+    passed: false,
+    exitCode: 1,
+    output: "AssertionError: expected 200 to equal 500",
+  });
+  expect(assertionFail).toBeNull();
 });

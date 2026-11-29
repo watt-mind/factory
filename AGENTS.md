@@ -46,7 +46,7 @@ Non-negotiable for every agent in this repo, in any harness. Full protocol: `$FA
 
 **Heartbeat** at each phase change (claimed → implemented → verified → PR open) and at least every 20 minutes, saying what changed. After 45 minutes of silence the ticket is reclaimed.
 
-**Verification is a gate, not a formality.** Run the ticket's exact Verification Command. Never advance state, open a PR, or report success on failing output. Never weaken a test or skip a check to get green — if the test is wrong, that's a finding to report, not to edit around.
+**Verification is a gate, not a formality.** Run the ticket's exact Verification Command (and any paired `## Manual Verification` steps). When no meaningful automated command exists, a structured `## Manual Verification` section (`Setup`, `Steps`, `Pass criteria`, `Evidence`) is a valid primary route; generic checks (e.g. bare `git diff --check`) and vague "verify manually" prose are never valid substitutes. Never advance state, open a PR, or report success on failing or blocked output. Never weaken a test or skip a check to get green — if the test is wrong, that's a finding to report, not to edit around.
 
 **Gate evidence must match the final relevant edits.** Run the ticket's verification and applicable checks before pushing; preserve the actual test/build/lint exit status when capturing output. Prefer redirecting output to a log and reading it afterward. If a pipeline is necessary, explicitly propagate failures from the gate command; success from `tee` or `tail` is not evidence. Follow the repository's supported test-selection and evidence-reuse policy rather than requiring duplicate broad suites for proven unchanged inputs. Missing or unavailable verification is never a pass.
 
@@ -75,6 +75,7 @@ Non-negotiable for every agent in this repo, in any harness. Full protocol: `$FA
 - PR: <url>
 - Model: <harness> / <model>
 - Verification: `<the ticket's exact command>` — pass, <one-line result summary>
+- Manual verification: pass | fail | blocked — <recorded evidence, or omit when not applicable>
 - UX critique: required — SHIP | required — FIX-FIRST resolved in <n> round(s) | skipped — <reason>
 - Files: <n> changed, all within Owned Paths   (or: exceptions listed with why)
 - Risks: <what the reviewer should look at first, including any reversible engineering assumptions made without blocking, or "none known">
