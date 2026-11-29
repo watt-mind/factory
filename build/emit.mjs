@@ -307,6 +307,7 @@ cleanGenerated(
   path.join(CLAUDE, "commands"),
   path.join(CLAUDE, "skills"),
   path.join(CLAUDE, "agents"),
+  path.join(CLAUDE, "hooks"),
   path.join(CODEX, "agents"),
   path.join(CODEX, "skills"),
   path.join(CODEX, "prompts"),
@@ -505,6 +506,12 @@ function emitPack({
     emit(path.join(ROOT, "dist", "AGENTS.floor.md"), packFloor);
   else if (packFloor && pack.plugin)
     emit(path.join(ROOT, "dist", `AGENTS.floor.${pack.plugin}.md`), packFloor);
+
+  const packRoot = pack.builtin ? SHARED : path.dirname(skillsRoot);
+  const hooksFile = path.join(packRoot, "hooks", "hooks.json");
+  if (pack.plugin && existsSync(hooksFile)) {
+    emit(path.join(plugin, "hooks", "hooks.json"), read(hooksFile));
+  }
 }
 
 for (const loaded of loadedPacks) emitPack(loaded);

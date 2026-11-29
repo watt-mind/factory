@@ -1503,3 +1503,18 @@ test("interactive commands and event-runtime scan prompts stay aligned on Backlo
     expect(text).toContain("zero-inbox");
   }
 });
+
+test("emit packages shared/hooks/hooks.json into plugins/core/hooks/hooks.json", () => {
+  const src = readFileSync(
+    path.join(ROOT, "shared", "hooks", "hooks.json"),
+    "utf8",
+  );
+  const dstPath = path.join(ROOT, "plugins", "core", "hooks", "hooks.json");
+  expect(existsSync(dstPath)).toBe(true);
+  const dst = readFileSync(dstPath, "utf8");
+  expect(dst).toBe(src);
+  const parsed = JSON.parse(dst);
+  expect(parsed.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command).toBe(
+    "factory guard-hook",
+  );
+});

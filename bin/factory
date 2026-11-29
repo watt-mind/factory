@@ -154,6 +154,8 @@ case "$cmd" in
   ci)           run_bun orchestrator/ci.mjs "$@" ;;
   ci-health)    run_bun orchestrator/ci-health.mjs "$@" ;;
   wait-ci)      run_bun tools/wait-ci.mjs "$@" ;;
+  wait-url)     run_bun tools/wait-url.mjs "$@" ;;
+  guard-hook)   run_bun tools/guard-hook.mjs "$@" ;;
   actions-cache) run_bun orchestrator/actions-cache.mjs "$@" ;;
   label-guard)  run_bun orchestrator/label-guard.mjs "$@" ;;
   digest)       run_bun orchestrator/digest.mjs "$@" ;;
@@ -444,6 +446,8 @@ factory — control plane (FACTORY_ROOT=$ROOT)
   ci-health     orchestrator/ci-health.mjs (base-branch red-streak alarm;
                 dry unless --apply; --report prints remembered alarms)
   wait-ci       tools/wait-ci.mjs (wait for CI workflow run + REST check-runs gate)
+  wait-url      tools/wait-url.mjs (bounded HTTP/deploy readiness waiter; replaces sleep loops)
+  guard-hook    tools/guard-hook.mjs (PreToolUse guard for gh pr checks, worktree git stash, sleep >5s, Linear MCP writes)
   actions-cache Actions cache usage guard (exits non-zero at warning threshold)
   label-guard   orchestrator/label-guard.mjs
   digest        orchestrator/digest.mjs

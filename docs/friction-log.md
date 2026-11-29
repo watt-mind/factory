@@ -22,23 +22,23 @@ Prefer removing the need over documenting the workaround. An env var or a script
 
 ### F-8 · Agents `sleep` to wait for CI instead of watching it
 
-**Seen:** `sleep 150; gh pr checks 166`, `sleep 180; echo done`, `sleep 60; echo done` across multiple runs. Still ×20 in the 697-run window (Aug 2026 retro) — includes runs from before the harness block landed; watch the next window.
+**Seen:** `sleep 150; gh pr checks 166`, `sleep 180; echo done`, `sleep 60; echo done` across multiple runs. Regressed heavily in the Nov 2026 4-day trace mine (263 sessions / 54,501 tool calls): Claude ran 2,620 `sleep N` calls and 1,221 `gh pr checks` calls vs. 106 `factory wait-ci` calls, causing 29 GitHub `HTTP 403: API rate limit exceeded` failures; Antigravity ran 166 `sleep N` calls and 10 `gh pr checks` calls vs. 3 `factory wait-ci`.
 
-A fixed sleep is a guess: too long wastes wall clock in a process holding a concurrency slot, too short means a re-poll. Select the pushed SHA's CI workflow with `gh run list --workflow ci.yml --commit <sha>`, wait with `gh run watch <run-id> --exit-status --interval 60`, and assert every check run is green via the REST check-runs endpoint.
+A fixed sleep is a guess: too long wastes wall clock in a process holding a concurrency slot, too short means a re-poll. Select the pushed SHA's CI workflow with `factory wait-ci --pr <N>` (REST-only, 60s poll interval, F-15 all-check-runs gate) rather than GraphQL-backed `gh pr checks`.
 
-**Fix:** rule added to `shared/floor.md` (§Waiting). The REST workflow selector and `gh run watch --exit-status --interval 60` avoid the shared GraphQL budget. factory-ticket.md documents that sleep-polling is blocked by the harness (a blocked tool call kills the run).
+**Fix:** Upgraded from prose-only to a mechanical PreToolUse hook (`tools/guard-hook.mjs` / `factory guard-hook`, emitted to `plugins/core/hooks/hooks.json`, GH-2488) that denies `gh pr checks` and fixed `sleep > 5s` calls, redirecting agents to `factory wait-ci` and `factory wait-url`.
 
-**Status:** fixed in the floor + harness block — if sleeps persist in _new_ transcripts after Aug 2026, the next step is a `scripts/wait-for-ci.sh` wrapper agents must call.
+**Status:** mechanically guarded (GH-2488) — watch the next trace window to confirm `gh pr checks` and GitHub 403 rate-limit hits drop to zero.
 
-### F-9 · Fixed sleeps waiting for dev servers to boot
+### F-9 · Fixed sleeps waiting for dev servers or deploys to boot
 
-**Seen:** `wasp start ... & sleep 60; tail log`, `astro dev & sleep 12; cat log`, `sleep 75; tail`.
+**Seen:** `wasp start ... & sleep 60; tail log`, `astro dev & sleep 12; cat log`, `sleep 75; tail`; Nov 2026 trace mine also showed `sleep 15; curl .../version.json` loops during deploy verification.
 
-Same shape as F-8 but for local processes, and the guess is worse: boot time varies with whether the worktree was warm-cloned or compiled from scratch.
+Same shape as F-8 but for local processes and live deploy URLs, and the guess is worse: boot and rollout times vary widely.
 
-**Fix:** bounded readiness poll (`for i in $(seq 60); do curl -sf ... && break; sleep 2; done`) documented alongside F-8. A repo-level `bin/wait-for-dev.sh` would be the stronger fix — a default rather than a rule — if this keeps recurring.
+**Fix:** Added `factory wait-url <url> [--expect-status <200|2xx>] [--expect-contains <sha>] [--interval 3] [--timeout 180]` (`tools/wait-url.mjs`, GH-2488) alongside the PreToolUse guard hook blocking fixed `sleep > 5s`.
 
-**Status:** open — document-only so far.
+**Status:** fixed mechanically (GH-2488).
 
 ### F-10 · A harness timeout is not a slot guarantee
 
@@ -56,13 +56,29 @@ Raising `--print-timeout` alone would trade a short hang for a long one: a wedge
 
 **Status:** fixed — watch whether profile-lock errors drop in the next friction window.
 
-### F-12 · Agents use the schpet `linear` CLI instead of `tools/ticket.mjs`
+### F-12 · Agents use the schpet `linear` CLI or Linear MCP writes instead of `tools/ticket.mjs`
 
-**Seen:** `linear issue comment CLNT-526 --body` (×23, wrong syntax — needs `comment add`), `linear issue query ...` (×28, filter type errors), plus ×18 Linear MCP `list_issues` validation failures.
+**Seen:** `linear issue comment CLNT-526 --body` (×23), `linear issue query ...` (×28), plus ×18 Linear MCP `list_issues` validation failures. Regressed in the Nov 2026 4-day trace mine: Claude made 1,857 Linear MCP calls with 55 errors (×10 `type:chore`, ×10 `type:improvement`, ×5 `agent:claude`, ×3 `type:tech-debt`, ×4 `save_comment` schema errors) vs. 0 errors across 80 Antigravity `factory ticket` calls.
 
-**Fix:** expanded §Linear in `shared/floor.md` to explicitly reject both the MCP and the standalone `linear` CLI, with the common failure shapes named.
+**Fix:** Mechanical PreToolUse hook (`tools/guard-hook.mjs` / `plugins/core/hooks/hooks.json`, GH-2488) now denies `mcp__plugin_linear_linear__save_issue` / `save_comment` / `create_issue` / `update_issue` and redirects agents to `factory ticket`.
 
-**Status:** fixed in floor — if failures persist, next step is blocking `linear` in agent shell allowlists.
+**Status:** mechanically guarded (GH-2488).
+
+### F-16 · Mutating `git stash` used inside agent worktrees
+
+**Seen:** 22 mutating `git stash` calls (e.g. `git stash -q -u`) across 15 Claude sessions in the Nov 2026 4-day trace mine despite the floor rule forbidding `git stash` in worktrees. Because `.git/refs/stash` is repo-global, a stash pop in one worktree silently steals uncommitted changes from another concurrent worktree.
+
+**Fix:** Mechanical PreToolUse hook (`tools/guard-hook.mjs`, GH-2488) denies `git rebase --autostash` everywhere and denies mutating `git stash` (anything other than `list`/`show`) whenever the target checkout is a git worktree (`.git` is a file).
+
+**Status:** mechanically guarded (GH-2488).
+
+### F-17 · Non-interactive `git` commands hang waiting for an editor
+
+**Seen:** 24 `hint: Waiting for your editor to close the file...` hits across Antigravity sessions in the Nov 2026 4-day trace mine when `git commit`, `git merge`, or `git rebase --continue` ran without `-m` / `--no-edit`.
+
+**Fix:** `runners/run-agent.sh` and `event-runtime/lib/adapters/child-env.mjs` (`safeChildEnvironment`) now default `GIT_EDITOR=true`, `GIT_SEQUENCE_EDITOR=true`, and `GIT_TERMINAL_PROMPT=0` for headless agent runs (GH-2488).
+
+**Status:** fixed (GH-2488).
 
 ### F-13 · legalease CI workflow repeat failures
 
@@ -110,7 +126,7 @@ Template 99 commits behind turned worktree setup into ~3 min each; three tickets
 
 ### F-5 · `ANTHROPIC_API_KEY` silently billed the API and disabled connectors — `fixed`
 
-Runs were billed per token instead of drawing on the subscription, and claude.ai connectors — including the Linear MCP — were disabled without anyone noticing. `run-agent.sh` and `tick.mjs` now unset it for the child; `--use-api` opts in deliberately.
+Runs were billed per token instead of drawing on the subscription, and claude.ai connectors — including the Linear MCP — were disabled without anyone noticing. `run-agent.sh`, `tick.mjs`, `child-env.mjs`, and `factory review` scrub it for child runs; after the Nov 2026 trace mine showed 10 remaining hits from direct shell `claude` invocations in Antigravity sessions, `tools/guard-hook.mjs` (GH-2488) also blocks direct `claude` shell calls while `ANTHROPIC_API_KEY` is set unless explicitly scrubbed.
 
 ### F-6 · Unknown slash commands reported success — `fixed`
 

@@ -1,0 +1,17 @@
+{
+  "description": "Factory mechanical PreToolUse guard: blocks gh pr checks, mutating git stash in worktrees, fixed sleep > 5s, Linear MCP writes, and ANTHROPIC_API_KEY leaks.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|mcp__.*linear.*__(save_issue|save_comment|create_issue|update_issue)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "factory guard-hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
