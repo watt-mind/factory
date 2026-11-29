@@ -16,13 +16,22 @@ Target open tickets **not currently live**: `Backlog`, `Triage`, and `Todo` (inc
 
 ## Backlog review receipts
 
-A valid backlog review receipt on a ticket records three fields: **Disposition**, **Evidence**, and **Review again when**.
+A valid backlog review receipt uses the canonical `## Backlog Review Receipt` block with a closed `Disposition` (`confirmed` | `monitor` | `blocked` | `retired`), non-empty `Evidence`, and an observable `Review again when` trigger (plus `Reviewed at: <YYYY-MM-DD> (<origin/base short SHA>)` when written so later sweeps can check `git log <sha>..origin/<base>`). When a ticket carries multiple receipts, the **newest receipt governs**:
 
-- **Routine sweeps skip backlog-reviewed issues with a valid receipt** unless:
+```md
+## Backlog Review Receipt
+
+- Disposition: confirmed | monitor | blocked | retired
+- Evidence: <commit/PR/log/doc citation>
+- Review again when: <observable trigger>
+- Reviewed at: <YYYY-MM-DD> (<origin/base short SHA>)
+```
+
+- **Routine sweeps skip `backlog-reviewed` issues with a valid newest receipt** unless:
   1. its `Review again when` trigger has fired,
   2. new evidence on `origin/<base>` or the tracker invalidates the recorded `Disposition`, or
   3. the operator explicitly named the issue in `$ARGUMENTS`.
-- **Labels alone never hide tickets.** A backlog-reviewed label without a valid receipt (missing `Disposition`, `Evidence`, or `Review again when`) is not skipped — examine it normally.
+- **Labels alone never hide tickets.** A `backlog-reviewed` label without a valid `## Backlog Review Receipt` (missing `Disposition`, `Evidence`, or `Review again when`, or using an unknown disposition) is not skipped — examine it normally (and `factory label-guard --apply` strips invalid `backlog-reviewed` labels mechanically).
 - **Dispatch eligibility stays independent.** A backlog review receipt or label never grants or blocks dispatch eligibility (`Todo` + `ai:agent-ready` + unassigned).
 
 ## Claim what you are examining

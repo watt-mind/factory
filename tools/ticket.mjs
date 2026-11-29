@@ -1092,6 +1092,35 @@ export function resolveControlPlaneForList({
   return { kind: null, repoName: cwdRepoName };
 }
 
+const warnedMismatches = new Set();
+
+/**
+ * Warn when a Linear issue key is used from inside a repository configured
+ * with `control_plane: github` (without an explicit `--repo` override).
+ * Returns the warning text or `null`.
+ */
+export function controlPlaneMismatchWarning({
+  ticketArg,
+  cwd = process.cwd(),
+  repos,
+  repoFlag = flag("repo"),
+} = {}) {
+  if (repoFlag || !isLinearIssueKey(ticketArg)) return null;
+  let cwdRepoName;
+  try {
+    cwdRepoName = resolveRepoName({ cwd, repos, repoFlag: undefined });
+  } catch {
+    return null;
+  }
+  const cwdRepo = cwdRepoName ? repos?.get?.(cwdRepoName) : null;
+  if (cwdRepo?.controlPlane !== "github") return null;
+  const key = String(ticketArg).trim();
+  return (
+    `warning: ${key} is a Linear key, but repo "${cwdRepo.name}" uses control_plane: github ` +
+    `(PR "Fixes ${key}" will not auto-close on GitHub and queue visibility is split).`
+  );
+}
+
 function controlPlane(
   ticketArg = positional[0],
   {
@@ -1144,6 +1173,15 @@ function controlPlane(
     return loadControlPlane(repoName ? { root, repoName } : { root });
   }
   const { kind, repoName } = resolveControlPlaneTarget({ ticketArg, repos });
+  const mismatch = controlPlaneMismatchWarning({
+    ticketArg,
+    repos,
+    repoFlag: flag("repo"),
+  });
+  if (mismatch && !warnedMismatches.has(mismatch)) {
+    warnedMismatches.add(mismatch);
+    process.stderr.write(`${mismatch}\n`);
+  }
   if (kind) return loadControlPlane({ root, kind });
   return loadControlPlane(repoName ? { root, repoName } : { root });
 }

@@ -474,8 +474,10 @@ describe("registry", () => {
     // prompt was re-pinned.
     // Regenerated (#828): dispatch brief forbids live-stack restarts during
     // verification and dispatch.json was re-pinned.
+    // Regenerated (#2486 / #2484): sweep-scan.md and triage-scan.md gained
+    // canonical Backlog Review Receipt parity and were re-pinned.
     const expected =
-      "sha256:d8a3dfed8726f42d3db4dcbe20429a08fd5bb2e88b94908866adf3597c662055";
+      "sha256:97012e791d216b94d933f8ccd5cf5c8e1e4bbe4989b6264116908d73c28630ef";
     expect(registryDigest(loadRegistry({ packRoots: [] }))).toBe(expected);
   });
 
