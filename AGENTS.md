@@ -28,7 +28,7 @@ Non-negotiable for every agent in this repo, in any harness. Full protocol: `$FA
 
 **Retroactive capture is the backstop, not the plan.** If you notice partway through, or while wrapping up, that work already done has no issue, file it _then_ — with the commits or PR linked and the state set to where the work actually is (`Done` if it is already merged and green), never dressed up as queued work. Before reporting a session finished, check that everything you changed is on a ticket. A late ticket beats an invisible change; both are worse than filing up front.
 
-**Claim before you code.** Set assignee to yourself, state `In Progress`, add `ai:in-progress`, then **re-read the ticket** — if the assignee isn't you, another agent won the race; take the next one. This read-back is the entire concurrency control.
+**Claim before you code.** Set assignee to yourself, state `In Progress`, add `ai:in-progress`, then **re-read the ticket** — if the assignee isn't you, another agent won the race; take the next one. This read-back is the entire concurrency control. When claiming via `factory ticket claim`, pass `--agent <harness> --model <model>` so exact model attribution is recorded without creating ephemeral model labels.
 
 **One ticket, one worktree.** Never share a checkout between concurrent tickets. **If the repo ships a worktree script (`bin/worktree-up.sh` or equivalent), it is mandatory** — git isolates branches, not ports or databases, and a migration against a shared dev database destroys another agent's work silently.
 
@@ -73,6 +73,7 @@ Non-negotiable for every agent in this repo, in any harness. Full protocol: `$FA
 ```
 ## Handoff
 - PR: <url>
+- Model: <harness> / <model>
 - Verification: `<the ticket's exact command>` — pass, <one-line result summary>
 - UX critique: required — SHIP | required — FIX-FIRST resolved in <n> round(s) | skipped — <reason>
 - Files: <n> changed, all within Owned Paths   (or: exceptions listed with why)

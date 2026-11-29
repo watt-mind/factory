@@ -1525,6 +1525,7 @@ const VALUE_FLAGS = new Set([
   "label",
   "limit",
   "merge-sha",
+  "model",
   "minutes",
   "parent",
   "pr",
@@ -1671,14 +1672,16 @@ const VERB_HELP = {
   claim: {
     summary: "Claim a ticket (In Progress, assign, swap claim labels)",
     usage:
-      "factory ticket claim <ISSUE-ID> [--agent <claude|codex|gemini>] [--repo <name>] [--json]",
+      "factory ticket claim <ISSUE-ID> [--agent <claude|codex|gemini|antigravity|agy|cursor|pi>] [--model <model>] [--repo <name>] [--json]",
     flags: [
       "--agent <name>  Agent harness label (default: claude)",
+      "--model <id>    Optional exact model ID recorded as claim attribution comment",
       "--repo <name>   Force a configured repository's control plane",
       "--json          Print raw JSON output",
     ],
     examples: [
-      "factory ticket claim CLNT-616 --agent claude",
+      "factory ticket claim CLNT-616 --agent claude --model claude-opus-4-6",
+      "factory ticket claim CLNT-9354 --agent antigravity --model gemini-4-neon",
       "factory ticket claim GH-2426",
     ],
   },
@@ -1938,6 +1941,26 @@ export function formatHelp(verbName = null) {
   ].join("\n");
 }
 
+/**
+ * Claim a ticket via the control plane and, when `--model` is supplied and the
+ * claim wins the race, post a concise attribution comment (`Claimed by
+ * <harness> (<model>)`) so exact model attribution is visible on the ticket
+ * without polluting workspace labels (GH-2498).
+ */
+export async function claimTicket(
+  cp,
+  key,
+  { harness = "claude", model = null } = {},
+) {
+  const result = await cp.claim(key, { harness });
+  const trimmedModel = typeof model === "string" ? model.trim() : "";
+  if (result.ok && trimmedModel) {
+    await commentWithRetry(cp, key, `Claimed by ${harness} (${trimmedModel})`);
+    return { ...result, harness, model: trimmedModel };
+  }
+  return result;
+}
+
 const VERBS = {
   async get() {
     const key = normalizeTicketRef(positional[0]);
@@ -1963,13 +1986,15 @@ const VERBS = {
   async claim() {
     const key = normalizeTicketRef(positional[0]);
     const harness = flag("agent", "claude");
+    const model = flag("model")?.trim() || null;
     // Linear has no compare-and-swap; the adapter's read-back IS the
     // concurrency control. `ok: false` is a lost race, not a transport error.
-    const result = await controlPlane(key).claim(key, { harness });
+    const cp = controlPlane(key);
+    const result = await claimTicket(cp, key, { harness, model });
     out(
       result,
       result.ok
-        ? `claimed ${key} as ${result.assignee}`
+        ? `claimed ${key} as ${result.assignee}${model ? ` (${harness} / ${model})` : ""}`
         : `LOST RACE on ${key} — now assigned to ${result.assignee ?? "someone else"}; take the next ticket`,
     );
     if (!result.ok) process.exit(1);
