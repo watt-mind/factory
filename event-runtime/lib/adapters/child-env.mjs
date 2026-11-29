@@ -146,6 +146,13 @@ export function safeChildEnvironment(
 
   Object.assign(childEnv, env);
   childEnv.FACTORY_ROOT = factoryRoot;
+  // Prevent non-interactive git commands from hanging waiting for an editor
+  // or terminal credential prompt inside headless agent runs (friction-log F-17).
+  if (childEnv.GIT_EDITOR === undefined) childEnv.GIT_EDITOR = "true";
+  if (childEnv.GIT_SEQUENCE_EDITOR === undefined)
+    childEnv.GIT_SEQUENCE_EDITOR = "true";
+  if (childEnv.GIT_TERMINAL_PROMPT === undefined)
+    childEnv.GIT_TERMINAL_PROMPT = "0";
 
   for (const key of [...PROVIDER_CREDENTIAL_ENV, ...extraStrip]) {
     delete childEnv[key];
