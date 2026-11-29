@@ -532,7 +532,7 @@ export async function gatherPulse({
     }
   })();
 
-  // 5a. Open GitHub PRs & Capacity / Flow Probe
+  // 5a. Open GitHub PRs & Capacity / Flow Probe (concurrent via async forge)
   let activeForge = forge;
   let ciRunError = null;
   if (!activeForge && fetchGitHub) {
@@ -552,114 +552,138 @@ export async function gatherPulse({
   let openPrError = null;
   let mergedError = null;
 
-  if (activeForge) {
-    try {
-      const openLimit = Math.max(15, toNonNegativeFinite(mergeBatchSize, 8));
-      const prs = activeForge.prList(null, {
-        state: "open",
-        limit: openLimit,
-        fields: [
-          "number",
-          "title",
-          "headRefName",
-          "isDraft",
-          "labels",
-          "statusCheckRollup",
-        ],
-        cwd: ROOT,
-      });
-      pulse.prs.total = prs.length;
-      pulse.prs.candidates = prs.map((pr) => {
-        const checks = pr.statusCheckRollup ?? [];
-        const labels = Array.isArray(pr.labels)
-          ? pr.labels
-              .map((l) => (typeof l === "string" ? l : l?.name))
-              .filter(Boolean)
-          : [];
-        const isEscalated = labels.includes("escalated");
-        let ciStatus = "NONE";
-        if (checks.length > 0) {
-          const hasFailure = checks.some((c) => c.conclusion === "FAILURE");
-          const hasPending = checks.some(
-            (c) => c.status === "IN_PROGRESS" || c.status === "QUEUED",
-          );
-          const allSuccess = checks.every((c) => c.conclusion === "SUCCESS");
-          if (hasFailure) ciStatus = "FAILING";
-          else if (hasPending) ciStatus = "PENDING";
-          else if (allSuccess) ciStatus = "PASSING";
-        }
-        return {
-          number: pr.number,
-          title: pr.title,
-          headRefName: pr.headRefName,
-          isDraft: pr.isDraft,
-          labels,
-          isEscalated,
-          ciStatus,
-        };
-      });
-      openEscalatedPrs = pulse.prs.candidates.filter(
-        (pr) => !pr.isDraft && pr.isEscalated,
-      ).length;
-      openMergeablePrs = pulse.prs.candidates.filter(
-        (pr) => !pr.isDraft && !pr.isEscalated && pr.ciStatus !== "FAILING",
-      ).length;
-      openReadyPrs = openMergeablePrs;
-    } catch (err) {
-      openPrError = err?.message ?? String(err);
-      pulse.prs.error = openPrError;
-    }
+  const githubTask = (async () => {
+    if (!activeForge) return;
+    const prListFn =
+      typeof activeForge.prListAsync === "function"
+        ? (repo, opts) => activeForge.prListAsync(repo, opts)
+        : (repo, opts) => Promise.resolve(activeForge.prList(repo, opts));
+    const runListFn =
+      typeof activeForge.runListAsync === "function"
+        ? (repo, opts) => activeForge.runListAsync(repo, opts)
+        : (repo, opts) => Promise.resolve(activeForge.runList(repo, opts));
 
-    try {
-      const ciRuns = activeForge.runList(null, {
-        limit: 40,
-        fields: ["databaseId", "status", "conclusion", "createdAt"],
-        cwd: ROOT,
-      });
-      for (const run of ciRuns ?? []) {
-        const status = String(run?.status ?? "").toLowerCase();
-        if (status === "in_progress") activeRuns += 1;
-        else if (QUEUED_RUN_STATUSES.has(status)) queuedRuns += 1;
-      }
-    } catch (err) {
-      ciRunError = err?.message ?? String(err);
-    }
+    const openLimit = Math.max(15, toNonNegativeFinite(mergeBatchSize, 8));
 
-    try {
-      const mergedPrs = activeForge.prList(null, {
-        state: "merged",
-        limit: 20,
-        fields: ["number", "mergedAt"],
-        cwd: ROOT,
-      });
-      const parsedNow =
-        now instanceof Date
-          ? now.getTime()
-          : typeof now === "number"
-            ? now
-            : Date.parse(now);
-      const effectiveNow = Number.isFinite(parsedNow) ? parsedNow : Date.now();
-      const hourAgo = effectiveNow - ONE_HOUR_MS;
-      for (const pr of mergedPrs ?? []) {
-        const mergedAtMs = pr?.mergedAt ? Date.parse(pr.mergedAt) : Number.NaN;
-        if (
-          Number.isFinite(mergedAtMs) &&
-          mergedAtMs >= hourAgo &&
-          mergedAtMs <= effectiveNow
-        ) {
-          mergedLastHour += 1;
-        }
+    const openPrsTask = (async () => {
+      try {
+        const prs = await prListFn(null, {
+          state: "open",
+          limit: openLimit,
+          fields: [
+            "number",
+            "title",
+            "headRefName",
+            "isDraft",
+            "labels",
+            "statusCheckRollup",
+          ],
+          cwd: ROOT,
+        });
+        pulse.prs.total = prs.length;
+        pulse.prs.candidates = prs.map((pr) => {
+          const checks = pr.statusCheckRollup ?? [];
+          const labels = Array.isArray(pr.labels)
+            ? pr.labels
+                .map((l) => (typeof l === "string" ? l : l?.name))
+                .filter(Boolean)
+            : [];
+          const isEscalated = labels.includes("escalated");
+          let ciStatus = "NONE";
+          if (checks.length > 0) {
+            const hasFailure = checks.some((c) => c.conclusion === "FAILURE");
+            const hasPending = checks.some(
+              (c) => c.status === "IN_PROGRESS" || c.status === "QUEUED",
+            );
+            const allSuccess = checks.every((c) => c.conclusion === "SUCCESS");
+            if (hasFailure) ciStatus = "FAILING";
+            else if (hasPending) ciStatus = "PENDING";
+            else if (allSuccess) ciStatus = "PASSING";
+          }
+          return {
+            number: pr.number,
+            title: pr.title,
+            headRefName: pr.headRefName,
+            isDraft: pr.isDraft,
+            labels,
+            isEscalated,
+            ciStatus,
+          };
+        });
+        openEscalatedPrs = pulse.prs.candidates.filter(
+          (pr) => !pr.isDraft && pr.isEscalated,
+        ).length;
+        openMergeablePrs = pulse.prs.candidates.filter(
+          (pr) => !pr.isDraft && !pr.isEscalated && pr.ciStatus !== "FAILING",
+        ).length;
+        openReadyPrs = openMergeablePrs;
+      } catch (err) {
+        openPrError = err?.message ?? String(err);
+        pulse.prs.error = openPrError;
       }
-    } catch (err) {
-      mergedError = err?.message ?? String(err);
-    }
-  }
+    })();
+
+    const ciRunsTask = (async () => {
+      try {
+        const ciRuns = await runListFn(null, {
+          limit: 40,
+          fields: ["databaseId", "status", "conclusion", "createdAt"],
+          cwd: ROOT,
+        });
+        for (const run of ciRuns ?? []) {
+          const status = String(run?.status ?? "").toLowerCase();
+          if (status === "in_progress") activeRuns += 1;
+          else if (QUEUED_RUN_STATUSES.has(status)) queuedRuns += 1;
+        }
+      } catch (err) {
+        ciRunError = err?.message ?? String(err);
+      }
+    })();
+
+    const mergedPrsTask = (async () => {
+      try {
+        const mergedPrs = await prListFn(null, {
+          state: "merged",
+          limit: 20,
+          fields: ["number", "mergedAt"],
+          cwd: ROOT,
+        });
+        const parsedNow =
+          now instanceof Date
+            ? now.getTime()
+            : typeof now === "number"
+              ? now
+              : Date.parse(now);
+        const effectiveNow = Number.isFinite(parsedNow)
+          ? parsedNow
+          : Date.now();
+        const hourAgo = effectiveNow - ONE_HOUR_MS;
+        for (const pr of mergedPrs ?? []) {
+          const mergedAtMs = pr?.mergedAt
+            ? Date.parse(pr.mergedAt)
+            : Number.NaN;
+          if (
+            Number.isFinite(mergedAtMs) &&
+            mergedAtMs >= hourAgo &&
+            mergedAtMs <= effectiveNow
+          ) {
+            mergedLastHour += 1;
+          }
+        }
+      } catch (err) {
+        mergedError = err?.message ?? String(err);
+      }
+    })();
+
+    await Promise.all([openPrsTask, ciRunsTask, mergedPrsTask]);
+  })();
 
   const [, , diskStats] = await Promise.all([
     stackTask,
     linearTask,
     diskTask,
     workspaceTask,
+    githubTask,
   ]);
   const { diskFreeGb, worktreeCount, t3WorktreeCount, t3WorktreeGb } =
     diskStats;
