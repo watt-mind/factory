@@ -510,7 +510,51 @@ function emitPack({
   const packRoot = pack.builtin ? SHARED : path.dirname(skillsRoot);
   const hooksFile = path.join(packRoot, "hooks", "hooks.json");
   if (pack.plugin && existsSync(hooksFile)) {
-    emit(path.join(plugin, "hooks", "hooks.json"), read(hooksFile));
+    const rawHooks = read(hooksFile);
+    emit(path.join(plugin, "hooks", "hooks.json"), rawHooks);
+    if (pack.builtin) {
+      const agyHooks = {
+        "factory-guard": {
+          PreToolUse: [
+            {
+              matcher:
+                "run_command|mcp__.*linear.*__(save_issue|save_comment|create_issue|update_issue)",
+              hooks: [
+                {
+                  type: "command",
+                  command: "factory guard-hook --harness antigravity",
+                  timeout: 5,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      emit(
+        path.join(GEMINI, "hooks.json"),
+        `${JSON.stringify(agyHooks, null, 2)}\n`,
+      );
+      const codexHooks = {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              hooks: [
+                {
+                  type: "command",
+                  command: "factory guard-hook --harness codex",
+                  timeout: 5,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      emit(
+        path.join(CODEX, "hooks.json"),
+        `${JSON.stringify(codexHooks, null, 2)}\n`,
+      );
+    }
   }
 }
 

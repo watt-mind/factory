@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 /**
- * Mechanical PreToolUse guard hook for Claude Code / Antigravity agents.
+ * Mechanical PreToolUse guard hook for Claude Code, Antigravity (`agy`), and
+ * Codex CLI.
  *
  * Enforces high-signal Factory operating-floor invariants that prose rules
  * alone fail to hold under load (see docs/friction-log.md):
@@ -10,18 +11,35 @@
  *   4. Bare `sleep N` (> 5s) in shell (F-8 / F-9) -> use `factory wait-ci` / `factory wait-url`
  *   5. Direct `claude` invocation with `ANTHROPIC_API_KEY` set (F-5) -> scrub or use `factory review`
  *
- * Protocol: reads PreToolUse JSON on stdin (`{ tool_name, tool_input, cwd }`).
- * On allow: exits 0 with no output.
- * On deny: writes Claude Code's `hookSpecificOutput` JSON (`permissionDecision: "deny"`)
- * to stdout and exits 0. Never throws on malformed/empty stdin (fail-open for hook transport).
+ * Usage:
+ *   factory guard-hook [--harness claude|antigravity|codex]
+ *   factory guard-hook --install [--harness claude|antigravity|codex]
+ *
+ * Protocols:
+ *   - claude:      stdin `{ tool_name, tool_input, cwd }`; deny -> stdout hookSpecificOutput JSON + exit 0; allow -> empty + exit 0
+ *   - antigravity: stdin `{ toolCall: { name, args }, cwd }`; deny -> stdout `{"decision":"deny","reason"}` + exit 0; allow -> `{"decision":"allow"}` + exit 0
+ *   - codex:       stdin `{ tool_name, tool_input, cwd }`; deny -> stderr reason + exit 2; allow -> empty + exit 0
  */
-import { lstatSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 
 const SHELL_TOOLS = new Set(["Bash", "run_command", "shell", "bash"]);
 
 const LINEAR_MCP_WRITE_RE =
   /^mcp__.*linear.*__(?:save_issue|save_comment|create_issue|update_issue)$/i;
+
+const CLAUDE_MATCHER =
+  "Bash|mcp__.*linear.*__(save_issue|save_comment|create_issue|update_issue)";
+const ANTIGRAVITY_MATCHER =
+  "run_command|mcp__.*linear.*__(save_issue|save_comment|create_issue|update_issue)";
+const CODEX_MATCHER = "Bash";
 
 /**
  * Strip single- and double-quoted string literals so words inside commit
@@ -67,7 +85,18 @@ function extractTargetDir(command, fallbackCwd) {
 }
 
 /**
- * Evaluate a PreToolUse hook payload.
+ * Detect harness protocol from explicit flag or payload shape.
+ */
+export function detectHarness(payload, explicitHarness = null) {
+  if (explicitHarness) return explicitHarness.toLowerCase();
+  if (payload && typeof payload === "object" && payload.toolCall) {
+    return "antigravity";
+  }
+  return "claude";
+}
+
+/**
+ * Evaluate a PreToolUse hook payload across Claude, Antigravity, and Codex.
  *
  * @param {object} payload
  * @param {{ env?: Record<string, string | undefined>, isWorktreeFn?: (dir: string) => boolean }} [opts]
@@ -78,8 +107,14 @@ export function evaluatePreToolUse(
   { env = process.env, isWorktreeFn = isGitWorktree } = {},
 ) {
   if (!payload || typeof payload !== "object") return null;
-  const toolName = String(payload.tool_name ?? payload.toolName ?? "");
-  const input = payload.tool_input ?? payload.toolInput ?? {};
+  const toolCall =
+    payload.toolCall && typeof payload.toolCall === "object"
+      ? payload.toolCall
+      : null;
+  const toolName = String(
+    toolCall?.name ?? payload.tool_name ?? payload.toolName ?? "",
+  );
+  const input = toolCall?.args ?? payload.tool_input ?? payload.toolInput ?? {};
   const cwd = payload.cwd ?? process.cwd();
 
   // 1. Block Linear MCP write tools (F-12 / F-3)
@@ -192,7 +227,145 @@ export function formatDenyOutput(decision) {
   });
 }
 
+/**
+ * Format allow/deny output + exit code for the target harness.
+ *
+ * @param {{ rule: string, reason: string } | null} decision
+ * @param {"claude" | "antigravity" | "codex"} harness
+ */
+export function formatHookResult(decision, harness = "claude") {
+  if (harness === "antigravity") {
+    if (!decision) {
+      return { exitCode: 0, stdout: '{"decision":"allow"}\n', stderr: "" };
+    }
+    return {
+      exitCode: 0,
+      stdout: `${JSON.stringify({ decision: "deny", reason: decision.reason })}\n`,
+      stderr: "",
+    };
+  }
+  if (harness === "codex") {
+    if (!decision) return { exitCode: 0, stdout: "", stderr: "" };
+    return { exitCode: 2, stdout: "", stderr: `${decision.reason}\n` };
+  }
+  // claude (default)
+  if (!decision) return { exitCode: 0, stdout: "", stderr: "" };
+  return {
+    exitCode: 0,
+    stdout: `${formatDenyOutput(decision)}\n`,
+    stderr: "",
+  };
+}
+
+function readJsonOrEmpty(filePath) {
+  if (!existsSync(filePath)) return {};
+  const raw = readFileSync(filePath, "utf8").trim();
+  return raw ? JSON.parse(raw) : {};
+}
+
+function upsertPreToolUseGroup(existingGroups, newGroup) {
+  const list = Array.isArray(existingGroups) ? existingGroups : [];
+  const filtered = list.filter((group) => {
+    const hooks = Array.isArray(group?.hooks) ? group.hooks : [];
+    return !hooks.some(
+      (h) =>
+        typeof h?.command === "string" &&
+        h.command.trim().startsWith("factory guard-hook"),
+    );
+  });
+  return [...filtered, newGroup];
+}
+
+/**
+ * Idempotently merge the Factory PreToolUse guard hook into local harness
+ * configs without overwriting existing user/Orca/Herdr hooks.
+ */
+export function installGuardHooks({
+  homeDir = homedir(),
+  targets = ["claude", "antigravity", "codex"],
+} = {}) {
+  const results = [];
+
+  if (targets.includes("claude")) {
+    const file = path.join(homeDir, ".claude", "settings.json");
+    mkdirSync(path.dirname(file), { recursive: true });
+    const data = readJsonOrEmpty(file);
+    data.hooks = data.hooks && typeof data.hooks === "object" ? data.hooks : {};
+    data.hooks.PreToolUse = upsertPreToolUseGroup(data.hooks.PreToolUse, {
+      matcher: CLAUDE_MATCHER,
+      hooks: [{ type: "command", command: "factory guard-hook", timeout: 5 }],
+    });
+    writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
+    results.push({ harness: "claude", file });
+  }
+
+  if (targets.includes("antigravity")) {
+    const file = path.join(homeDir, ".gemini", "config", "hooks.json");
+    mkdirSync(path.dirname(file), { recursive: true });
+    const data = readJsonOrEmpty(file);
+    data["factory-guard"] = {
+      PreToolUse: [
+        {
+          matcher: ANTIGRAVITY_MATCHER,
+          hooks: [
+            {
+              type: "command",
+              command: "factory guard-hook --harness antigravity",
+              timeout: 5,
+            },
+          ],
+        },
+      ],
+    };
+    writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
+    results.push({ harness: "antigravity", file });
+  }
+
+  if (targets.includes("codex")) {
+    const file = path.join(homeDir, ".codex", "hooks.json");
+    mkdirSync(path.dirname(file), { recursive: true });
+    const data = readJsonOrEmpty(file);
+    data.hooks = data.hooks && typeof data.hooks === "object" ? data.hooks : {};
+    data.hooks.PreToolUse = upsertPreToolUseGroup(data.hooks.PreToolUse, {
+      matcher: CODEX_MATCHER,
+      hooks: [
+        {
+          type: "command",
+          command: "factory guard-hook --harness codex",
+          timeout: 5,
+        },
+      ],
+    });
+    writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
+    results.push({ harness: "codex", file });
+  }
+
+  return results;
+}
+
+function parseCliArgs(argv = process.argv.slice(2)) {
+  let harness = null;
+  let install = false;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--harness") harness = argv[++i] ?? null;
+    else if (argv[i] === "--install") install = true;
+  }
+  return { harness, install };
+}
+
 async function main() {
+  const { harness: explicitHarness, install } = parseCliArgs();
+  if (install) {
+    const targets = explicitHarness
+      ? [explicitHarness.toLowerCase()]
+      : ["claude", "antigravity", "codex"];
+    const installed = installGuardHooks({ targets });
+    for (const r of installed) {
+      console.log(`installed ${r.harness.padEnd(11)} -> ${r.file}`);
+    }
+    return;
+  }
+
   let raw = "";
   for await (const chunk of process.stdin) {
     raw += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
@@ -204,10 +377,12 @@ async function main() {
   } catch {
     return;
   }
+  const harness = detectHarness(payload, explicitHarness);
   const decision = evaluatePreToolUse(payload);
-  if (decision) {
-    process.stdout.write(`${formatDenyOutput(decision)}\n`);
-  }
+  const res = formatHookResult(decision, harness);
+  if (res.stdout) process.stdout.write(res.stdout);
+  if (res.stderr) process.stderr.write(res.stderr);
+  if (res.exitCode !== 0) process.exit(res.exitCode);
 }
 
 if (import.meta.main || process.argv[1]?.endsWith("guard-hook.mjs")) {

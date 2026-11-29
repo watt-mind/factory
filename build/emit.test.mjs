@@ -1504,7 +1504,7 @@ test("interactive commands and event-runtime scan prompts stay aligned on Backlo
   }
 });
 
-test("emit packages shared/hooks/hooks.json into plugins/core/hooks/hooks.json", () => {
+test("emit packages shared/hooks/hooks.json into plugins/core, dist/gemini, and dist/codex", () => {
   const src = readFileSync(
     path.join(ROOT, "shared", "hooks", "hooks.json"),
     "utf8",
@@ -1516,5 +1516,19 @@ test("emit packages shared/hooks/hooks.json into plugins/core/hooks/hooks.json",
   const parsed = JSON.parse(dst);
   expect(parsed.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command).toBe(
     "factory guard-hook",
+  );
+
+  const agyPath = path.join(ROOT, "dist", "gemini", "hooks.json");
+  expect(existsSync(agyPath)).toBe(true);
+  const agy = JSON.parse(readFileSync(agyPath, "utf8"));
+  expect(agy["factory-guard"]?.PreToolUse?.[0]?.hooks?.[0]?.command).toBe(
+    "factory guard-hook --harness antigravity",
+  );
+
+  const codexPath = path.join(ROOT, "dist", "codex", "hooks.json");
+  expect(existsSync(codexPath)).toBe(true);
+  const codex = JSON.parse(readFileSync(codexPath, "utf8"));
+  expect(codex.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command).toBe(
+    "factory guard-hook --harness codex",
   );
 });
