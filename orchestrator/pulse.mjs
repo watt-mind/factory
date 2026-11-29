@@ -137,21 +137,47 @@ export function computeCapacity({
   };
 }
 
-function sh(args, cwd = ROOT) {
+const T3_DU_TIMEOUT_MS = 3000;
+const DEFAULT_MIN_DISK_FREE_GB = 5;
+
+async function shAsync(args, cwd = ROOT, { timeoutMs = 0 } = {}) {
+  let proc = null;
+  let timer = null;
   try {
-    const result = Bun.spawnSync({
+    proc = Bun.spawn({
       cmd: args,
       cwd,
       stdout: "pipe",
       stderr: "pipe",
     });
+    let timedOut = false;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          proc?.kill();
+        } catch {
+          /* intentionally ignored */
+        }
+      }, timeoutMs);
+    }
+    const [out, err, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (timedOut) {
+      return { ok: false, out: "", err: `timed out after ${timeoutMs}ms` };
+    }
     return {
-      ok: result.exitCode === 0,
-      out: result.stdout.toString().trim(),
-      err: result.stderr.toString().trim(),
+      ok: exitCode === 0,
+      out: out.trim(),
+      err: err.trim(),
     };
   } catch (err) {
     return { ok: false, out: "", err: String(err) };
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -184,10 +210,12 @@ export async function gatherPulse({
   forge = null,
   runnerCap = 8,
   mergeBatchSize = 8,
+  minDiskFreeGb = DEFAULT_MIN_DISK_FREE_GB,
+  measureT3WorktreeSize = false,
   now = Date.now(),
   controlPlane,
   webFetch = globalThis.fetch,
-  workspaceProbe = sh,
+  workspaceProbe = shAsync,
   workspaceCwd = ROOT,
   t3WorktreesDir = process.env.FACTORY_T3_WORKTREES_DIR ??
     path.join(homedir(), ".t3", "worktrees"),
@@ -210,7 +238,7 @@ export async function gatherPulse({
     },
     prs: { total: 0, candidates: [] },
     capacity: {
-      ...computeCapacity({ runnerCap, mergeBatchSize }),
+      ...computeCapacity({ runnerCap, mergeBatchSize, minDiskFreeGb }),
       available: false,
     },
     workspace: {
@@ -222,101 +250,111 @@ export async function gatherPulse({
     },
   };
 
-  // 1. API Health & Status
-  try {
-    const healthJson = await controlApi("/health", { host, port });
-    pulse.stack.api = {
-      ok: true,
-      policyVersion: healthJson.policyVersion,
-      env: healthJson.env?.name,
-    };
-  } catch (err) {
-    const code = controlApiFailureCode(err);
-    pulse.stack.api = { ok: false, code, error: `${code}: ${err.message}` };
-  }
+  // Start all async probe groups immediately so network I/O and local
+  // subprocesses overlap with each other and with synchronous forge reads.
 
-  // 2. Web UI Health
-  try {
-    const webRes = await webFetch(`http://${host}:${webPort}/`, {
-      signal: AbortSignal.timeout(2000),
-    });
-    const ok = webRes.ok || webRes.status === 404; // serving HTTP
-    pulse.stack.web = ok
-      ? { ok: true, port: webPort }
-      : {
+  // 1-3. Local Stack Health (API + Web in parallel, then API details)
+  const stackTask = (async () => {
+    const apiHealthTask = (async () => {
+      try {
+        const healthJson = await controlApi("/health", { host, port });
+        pulse.stack.api = {
+          ok: true,
+          policyVersion: healthJson.policyVersion,
+          env: healthJson.env?.name,
+        };
+      } catch (err) {
+        const code = controlApiFailureCode(err);
+        pulse.stack.api = { ok: false, code, error: `${code}: ${err.message}` };
+      }
+    })();
+
+    const webHealthTask = (async () => {
+      try {
+        const webRes = await webFetch(`http://${host}:${webPort}/`, {
+          signal: AbortSignal.timeout(2000),
+        });
+        const ok = webRes.ok || webRes.status === 404; // serving HTTP
+        pulse.stack.web = ok
+          ? { ok: true, port: webPort }
+          : {
+              ok: false,
+              port: webPort,
+              error: `WEB_DOWN: Web UI returned HTTP ${webRes.status}`,
+            };
+      } catch (err) {
+        pulse.stack.web = {
           ok: false,
           port: webPort,
-          error: `WEB_DOWN: Web UI returned HTTP ${webRes.status}`,
-        };
-  } catch (err) {
-    pulse.stack.web = {
-      ok: false,
-      port: webPort,
-      error: `WEB_DOWN: Web UI on :${webPort} unreachable (${err.message})`,
-    };
-  }
-
-  // 3. Status & Workers & Runs from API (if alive)
-  if (pulse.stack.api.ok) {
-    try {
-      const [statusRes, workersRes, runsRes, sandboxRefusals] =
-        await Promise.all([
-          controlApi("/status", { host, port }),
-          controlApi("/workers", { host, port }),
-          controlApi("/runs?state=RUNNING", { host, port }),
-          fetchRecentSandboxRefusals({ host, port }),
-        ]);
-
-      if (workersRes?.workers) {
-        const workers = workersRes.workers;
-        pulse.stack.workers = {
-          total: workers.length,
-          busy: workers.filter((w) => w.state === "busy").length,
-          idle: workers.filter((w) => w.state === "idle").length,
-          list: workers.map((w) => ({
-            id: w.workerId,
-            state: w.state,
-            host: w.host,
-            runId: w.runId,
-          })),
+          error: `WEB_DOWN: Web UI on :${webPort} unreachable (${err.message})`,
         };
       }
+    })();
 
-      if (statusRes?.runs?.byState) {
-        pulse.runs.byState = statusRes.runs.byState;
-      }
-      if (statusRes?.proposals?.open) {
-        pulse.runs.proposed = statusRes.proposals.open;
-      }
+    await apiHealthTask;
+    if (pulse.stack.api.ok) {
+      try {
+        const [statusRes, workersRes, runsRes, sandboxRefusals] =
+          await Promise.all([
+            controlApi("/status", { host, port }),
+            controlApi("/workers", { host, port }),
+            controlApi("/runs?state=RUNNING", { host, port }),
+            fetchRecentSandboxRefusals({ host, port }),
+          ]);
 
-      if (runsRes?.runs) {
-        pulse.runs.active = runsRes.runs.map((r) => ({
-          runId: r.runId,
-          agent: r.agent,
-          state: r.state,
-          eventId: r.eventId,
-          model: r.model,
-          created_at: r.created_at,
-          updated_at: r.updated_at,
-        }));
+        if (workersRes?.workers) {
+          const workers = workersRes.workers;
+          pulse.stack.workers = {
+            total: workers.length,
+            busy: workers.filter((w) => w.state === "busy").length,
+            idle: workers.filter((w) => w.state === "idle").length,
+            list: workers.map((w) => ({
+              id: w.workerId,
+              state: w.state,
+              host: w.host,
+              runId: w.runId,
+            })),
+          };
+        }
+
+        if (statusRes?.runs?.byState) {
+          pulse.runs.byState = statusRes.runs.byState;
+        }
+        if (statusRes?.proposals?.open) {
+          pulse.runs.proposed = statusRes.proposals.open;
+        }
+
+        if (runsRes?.runs) {
+          pulse.runs.active = runsRes.runs.map((r) => ({
+            runId: r.runId,
+            agent: r.agent,
+            state: r.state,
+            eventId: r.eventId,
+            model: r.model,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+          }));
+        }
+        pulse.runs.sandboxRefusals = sandboxRefusals;
+      } catch (err) {
+        const code = controlApiFailureCode(err);
+        // A failed protected read (auth, control lock, timeout, 5xx) is not an
+        // idle factory. Surface it to the operator instead of leaving the
+        // default empty workers/runs values, keeping what /health told us.
+        pulse.stack.api = {
+          ...pulse.stack.api,
+          ok: false,
+          code,
+          error: `${code}: ${err.message}`,
+        };
       }
-      pulse.runs.sandboxRefusals = sandboxRefusals;
-    } catch (err) {
-      const code = controlApiFailureCode(err);
-      // A failed protected read (auth, control lock, timeout, 5xx) is not an
-      // idle factory. Surface it to the operator instead of leaving the
-      // default empty workers/runs values, keeping what /health told us.
-      pulse.stack.api = {
-        ...pulse.stack.api,
-        ok: false,
-        code,
-        error: `${code}: ${err.message}`,
-      };
     }
-  }
+    await webHealthTask;
+  })();
 
   // 4. Linear Supply
-  if (fetchLinear) {
+  const linearTask = (async () => {
+    if (!fetchLinear) return;
     try {
       // Find repo team from repos.yaml
       let team = "WM";
@@ -381,9 +419,120 @@ export async function gatherPulse({
     } catch (err) {
       pulse.supply.error = err.message;
     }
-  }
+  })();
 
-  // 5. Open GitHub PRs & Capacity / Flow Probe
+  // 5b. Disk & Worktrees (async; only run recursive `du -sk` on low disk or --du)
+  const diskTask = (async () => {
+    let diskFreeGb = null;
+    let worktreeCount = null;
+    let t3WorktreeCount = null;
+    let t3WorktreeGb = null;
+
+    try {
+      const [dfRes, wtRes] = await Promise.all([
+        workspaceProbe(["df", "-Pk", ROOT], ROOT),
+        workspaceProbe(["git", "worktree", "list", "--porcelain"], ROOT),
+      ]);
+      if (dfRes?.ok && dfRes.out) {
+        const lines = dfRes.out.trim().split("\n");
+        const cols = (lines[lines.length - 1] || "").trim().split(/\s+/);
+        const availKb = Number(cols[3]);
+        if (Number.isFinite(availKb) && availKb >= 0) {
+          diskFreeGb = Math.round((availKb / (1024 * 1024)) * 10) / 10;
+        }
+      }
+      if (wtRes?.ok && wtRes.out) {
+        worktreeCount = wtRes.out
+          .split("\n")
+          .filter((line) => line.startsWith("worktree ")).length;
+      }
+    } catch {
+      // Non-fatal: leave diskFreeGb / worktreeCount null when probe fails.
+    }
+
+    try {
+      if (t3WorktreesDir && existsSync(t3WorktreesDir)) {
+        let count = 0;
+        for (const entry of readdirSync(t3WorktreesDir, {
+          withFileTypes: true,
+        })) {
+          if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+          const entryPath = path.join(t3WorktreesDir, entry.name);
+          if (existsSync(path.join(entryPath, ".git"))) {
+            count += 1;
+          } else {
+            for (const child of readdirSync(entryPath, {
+              withFileTypes: true,
+            })) {
+              if (child.isDirectory() && !child.name.startsWith(".")) {
+                count += 1;
+              }
+            }
+          }
+        }
+        t3WorktreeCount = count;
+
+        // `du -sk ~/.t3/worktrees` walks every file in every worktree and is
+        // the dominant latency cost on healthy disks. Run it when disk free
+        // space is below 2x the cleanup threshold, unknown, or explicitly asked.
+        const shouldMeasureSize =
+          measureT3WorktreeSize ||
+          diskFreeGb === null ||
+          diskFreeGb < minDiskFreeGb * 2;
+        if (shouldMeasureSize) {
+          const duRes = await workspaceProbe(
+            ["du", "-sk", t3WorktreesDir],
+            ROOT,
+            {
+              timeoutMs: T3_DU_TIMEOUT_MS,
+            },
+          );
+          if (duRes?.ok && duRes.out) {
+            const kb = Number(duRes.out.trim().split(/\s+/)[0]);
+            if (Number.isFinite(kb) && kb >= 0) {
+              t3WorktreeGb = Math.round((kb / (1024 * 1024)) * 10) / 10;
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: leave t3WorktreeCount / t3WorktreeGb null when probe fails.
+    }
+
+    return { diskFreeGb, worktreeCount, t3WorktreeCount, t3WorktreeGb };
+  })();
+
+  // 6. Workspace Freshness (all 5 git probes in parallel)
+  const workspaceTask = (async () => {
+    try {
+      const [branchRes, headRes, statusRes, behindRes, aheadRes] =
+        await Promise.all([
+          workspaceProbe(["git", "branch", "--show-current"], workspaceCwd),
+          workspaceProbe(["git", "rev-parse", "--short", "HEAD"], workspaceCwd),
+          workspaceProbe(["git", "status", "--porcelain"], workspaceCwd),
+          workspaceProbe(
+            ["git", "rev-list", "--count", "HEAD..origin/develop"],
+            workspaceCwd,
+          ),
+          workspaceProbe(
+            ["git", "rev-list", "--count", "origin/develop..HEAD"],
+            workspaceCwd,
+          ),
+        ]);
+
+      pulse.workspace = {
+        branch: branchRes.ok ? branchRes.out : "unknown",
+        head: headRes.ok ? headRes.out : "unknown",
+        behind: behindRes.ok ? parseInt(behindRes.out, 10) || 0 : 0,
+        ahead: aheadRes.ok ? parseInt(aheadRes.out, 10) || 0 : 0,
+        clean: statusRes.ok && statusRes.out.length === 0,
+      };
+    } catch {
+      /* intentionally ignored */
+    }
+  })();
+
+  // 5a. Open GitHub PRs & Capacity / Flow Probe
   let activeForge = forge;
   let ciRunError = null;
   if (!activeForge && fetchGitHub) {
@@ -506,64 +655,14 @@ export async function gatherPulse({
     }
   }
 
-  let diskFreeGb = null;
-  let worktreeCount = null;
-  let t3WorktreeCount = null;
-  let t3WorktreeGb = null;
-  try {
-    const dfRes = workspaceProbe(["df", "-Pk", ROOT], ROOT);
-    if (dfRes?.ok && dfRes.out) {
-      const lines = dfRes.out.trim().split("\n");
-      const cols = (lines[lines.length - 1] || "").trim().split(/\s+/);
-      const availKb = Number(cols[3]);
-      if (Number.isFinite(availKb) && availKb >= 0) {
-        diskFreeGb = Math.round((availKb / (1024 * 1024)) * 10) / 10;
-      }
-    }
-    const wtRes = workspaceProbe(
-      ["git", "worktree", "list", "--porcelain"],
-      ROOT,
-    );
-    if (wtRes?.ok && wtRes.out) {
-      worktreeCount = wtRes.out
-        .split("\n")
-        .filter((line) => line.startsWith("worktree ")).length;
-    }
-  } catch {
-    // Non-fatal: leave diskFreeGb / worktreeCount null when probe fails.
-  }
-
-  try {
-    if (t3WorktreesDir && existsSync(t3WorktreesDir)) {
-      let count = 0;
-      for (const entry of readdirSync(t3WorktreesDir, {
-        withFileTypes: true,
-      })) {
-        if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-        const entryPath = path.join(t3WorktreesDir, entry.name);
-        if (existsSync(path.join(entryPath, ".git"))) {
-          count += 1;
-        } else {
-          for (const child of readdirSync(entryPath, { withFileTypes: true })) {
-            if (child.isDirectory() && !child.name.startsWith(".")) {
-              count += 1;
-            }
-          }
-        }
-      }
-      t3WorktreeCount = count;
-
-      const duRes = workspaceProbe(["du", "-sk", t3WorktreesDir], ROOT);
-      if (duRes?.ok && duRes.out) {
-        const kb = Number(duRes.out.trim().split(/\s+/)[0]);
-        if (Number.isFinite(kb) && kb >= 0) {
-          t3WorktreeGb = Math.round((kb / (1024 * 1024)) * 10) / 10;
-        }
-      }
-    }
-  } catch {
-    // Non-fatal: leave t3WorktreeCount / t3WorktreeGb null when probe fails.
-  }
+  const [, , diskStats] = await Promise.all([
+    stackTask,
+    linearTask,
+    diskTask,
+    workspaceTask,
+  ]);
+  const { diskFreeGb, worktreeCount, t3WorktreeCount, t3WorktreeGb } =
+    diskStats;
 
   const capacityErrors = [openPrError, ciRunError, mergedError].filter(Boolean);
   if (capacityErrors.length > 0) {
@@ -583,46 +682,13 @@ export async function gatherPulse({
       worktreeCount,
       t3WorktreeCount,
       t3WorktreeGb,
+      minDiskFreeGb,
     }),
     available: Boolean(activeForge && !ciRunError),
     ...(ciRunError ? { ciRunError } : {}),
     ...(mergedError ? { mergedError } : {}),
     ...(openPrError ? { openPrError } : {}),
   };
-
-  // 6. Workspace Freshness
-  try {
-    const branchRes = workspaceProbe(
-      ["git", "branch", "--show-current"],
-      workspaceCwd,
-    );
-    const headRes = workspaceProbe(
-      ["git", "rev-parse", "--short", "HEAD"],
-      workspaceCwd,
-    );
-    const statusRes = workspaceProbe(
-      ["git", "status", "--porcelain"],
-      workspaceCwd,
-    );
-    const behindRes = workspaceProbe(
-      ["git", "rev-list", "--count", "HEAD..origin/develop"],
-      workspaceCwd,
-    );
-    const aheadRes = workspaceProbe(
-      ["git", "rev-list", "--count", "origin/develop..HEAD"],
-      workspaceCwd,
-    );
-
-    pulse.workspace = {
-      branch: branchRes.ok ? branchRes.out : "unknown",
-      head: headRes.ok ? headRes.out : "unknown",
-      behind: behindRes.ok ? parseInt(behindRes.out, 10) || 0 : 0,
-      ahead: aheadRes.ok ? parseInt(aheadRes.out, 10) || 0 : 0,
-      clean: statusRes.ok && statusRes.out.length === 0,
-    };
-  } catch {
-    /* intentionally ignored */
-  }
 
   return pulse;
 }
@@ -775,9 +841,13 @@ export function formatPulse(pulse) {
         `  Disk/Worktrees:  ${cap.diskFreeGb ?? "?"} GiB free, ${cap.worktreeCount ?? "?"} worktrees${t3Detail}`,
       );
       if ((cap.t3WorktreeGb ?? 0) >= 10 || (cap.t3WorktreeCount ?? 0) >= 10) {
+        const sizeSuffix =
+          cap.t3WorktreeGb !== null && cap.t3WorktreeGb !== undefined
+            ? ` (${cap.t3WorktreeGb} GiB)`
+            : "";
         lines.push(
           c.yellow(
-            `  Warning:         ~/.t3/worktrees has ${cap.t3WorktreeCount ?? "?"} worktrees (${cap.t3WorktreeGb ?? "?"} GiB) — consider pruning stale T3 worktrees`,
+            `  Warning:         ~/.t3/worktrees has ${cap.t3WorktreeCount ?? "?"} worktrees${sizeSuffix} — consider pruning stale T3 worktrees`,
           ),
         );
       }
@@ -811,10 +881,11 @@ export function formatPulse(pulse) {
 if (import.meta.main) {
   const argv = process.argv.slice(2);
   const jsonOut = argv.includes("--json");
+  const measureT3WorktreeSize = argv.includes("--du");
   const repoIdx = argv.indexOf("--repo");
   const repoName = repoIdx !== -1 ? argv[repoIdx + 1] : "factory";
 
-  const pulse = await gatherPulse({ repoName });
+  const pulse = await gatherPulse({ repoName, measureT3WorktreeSize });
   if (jsonOut) {
     console.log(JSON.stringify(pulse, null, 2));
   } else {
