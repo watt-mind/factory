@@ -119,6 +119,19 @@ export function parseOwnedPaths(description = "") {
 
   return (
     out
+      .flatMap((line) => {
+        // Handle comma-separated backticked paths like "`src/a.ts`, `src/b.ts`"
+        const backticked = [...line.matchAll(/`([^`]+)`/g)].map((m) =>
+          m[1].trim(),
+        );
+        if (backticked.length >= 2) return backticked;
+        // Handle a single backticked path followed by inline prose ("`src/a.ts` — fix bug")
+        const leadingBacktick = line.match(
+          /^`([^`]+)`(?:\s*(?:—|–|-|:|\([^()]*\)).*)?$/,
+        );
+        if (leadingBacktick) return [leadingBacktick[1].trim()];
+        return [line];
+      })
       .map((s) => s.replace(/`/g, "").replace(/[,;]$/, "").trim())
       // Tickets routinely annotate a path with its change kind — "(new)",
       // "(modified)", "(deleted)" — right after the backtick. Left in place that
@@ -144,22 +157,110 @@ export function parseOwnedPaths(description = "") {
 /**
  * Owned Paths for collision/dispatch purposes.
  *
- * A ticket whose Owned Paths section is missing or fails to parse used to be
- * permanently undispatchable — `parseOwnedPaths` returning [] read as "not
- * agent-ready" to every caller, so a ticket with a real spec but a parse miss
- * (an unusual format, a typo in the heading) sat in Todo forever, silently,
- * until stuck.mjs's "unparseable owned paths" report caught it. That's a
- * human-in-the-loop requirement for what should be a self-healing case.
- *
- * Empty now means "unknown scope", which collision-wise is the maximal glob:
- * the ticket is still dispatchable, but only when nothing else is in flight,
- * and nothing else can start while it's running. Same bias as globsOverlap —
- * a false "collides with everything" costs one serialized ticket; a false
- * "collides with nothing" risks two agents editing the same file.
+ * When a ticket has no parseable Owned Paths (e.g. legacy tickets or non-code
+ * `None in this repo` tickets), returns `[]` rather than the whole-repo `**`
+ * sentinel so unparseable tickets do not silently lock the entire repository
+ * and serialize unrelated parallel work (GH-2492). Callers that require parsed
+ * Owned Paths (such as `label-guard` and `planner`) check `parseOwnedPaths`
+ * directly.
  */
 export function effectiveOwnedPaths(description = "") {
-  const own = parseOwnedPaths(description);
-  return own.length ? own : ["**"];
+  return parseOwnedPaths(description);
+}
+
+/**
+ * Return true when an Owned Paths entry is overly broad for parallel dispatch
+ * (a glob wildcard or bare directory), unless explicitly allowlisted by repo
+ * closure policy (e.g. `dist/**`, `plugins/core/**`).
+ */
+export function isBroadOwnedPath(pattern, { allowGlobs = [] } = {}) {
+  const clean = String(pattern ?? "")
+    .trim()
+    .replace(/^\.\//, "");
+  if (!clean) return false;
+  const normalizedAllow = new Set(
+    allowGlobs.map((g) => String(g).trim().replace(/^\.\//, "")),
+  );
+  if (normalizedAllow.has(clean)) return false;
+  if (isMatchEverythingGlob(clean)) return true;
+  if (/[*?[\]{}]/.test(clean)) return true;
+  if (clean.endsWith("/")) return true;
+  const base = path.posix.basename(clean);
+  // Bare directory with no file extension (except well-known extensionless root files)
+  const KNOWN_EXTENSIONLESS = new Set([
+    "Dockerfile",
+    "Makefile",
+    "Procfile",
+    "Jenkinsfile",
+    "LICENSE",
+    "NOTICE",
+    "README",
+  ]);
+  if (!base.includes(".") && !KNOWN_EXTENSIONLESS.has(base)) return true;
+  return false;
+}
+
+/** Return overly broad Owned Paths entries in a ticket description. */
+export function broadOwnedPaths(description = "", opts = {}) {
+  return parseOwnedPaths(description).filter((p) => isBroadOwnedPath(p, opts));
+}
+
+/** Count `## Owned Paths` headings when duplicated (> 1), else 0. */
+export function duplicateOwnedPathsSections(description = "") {
+  const count = matchingTicketSections(description, (heading) =>
+    /\bOwned Paths\b/i.test(heading),
+  ).length;
+  return count > 1 ? count : 0;
+}
+
+/**
+ * Summarize lock contention between running (`inProgress`) and `ready` tickets.
+ * Returns blockers sorted by how many ready tickets they collide with.
+ */
+export function ownedPathsContention(
+  inProgress = [],
+  ready = [],
+  { allowGlobs = [] } = {},
+) {
+  const active = [
+    ...inProgress.map((t) => ({
+      identifier: t.identifier,
+      title: t.title ?? "",
+      state: "in_progress",
+      paths: effectiveOwnedPaths(t.description ?? ""),
+    })),
+    ...ready.map((t) => ({
+      identifier: t.identifier,
+      title: t.title ?? "",
+      state: "ready",
+      paths: effectiveOwnedPaths(t.description ?? ""),
+    })),
+  ].filter((t) => t.paths.length > 0);
+
+  const blockers = [];
+  for (const holder of active) {
+    const colliding = [];
+    for (const target of ready) {
+      if (target.identifier === holder.identifier) continue;
+      const targetPaths = effectiveOwnedPaths(target.description ?? "");
+      if (!targetPaths.length) continue;
+      if (pathsCollide(holder.paths, targetPaths)) {
+        colliding.push(target.identifier);
+      }
+    }
+    if (colliding.length) {
+      blockers.push({
+        identifier: holder.identifier,
+        state: holder.state,
+        broadPaths: holder.paths.filter((p) =>
+          isBroadOwnedPath(p, { allowGlobs }),
+        ),
+        collidesWith: colliding,
+      });
+    }
+  }
+  blockers.sort((a, b) => b.collidesWith.length - a.collidesWith.length);
+  return blockers;
 }
 
 /**
@@ -865,7 +966,7 @@ export function formatOwnedPathClosureGaps(gaps = []) {
  * computed once per batch, because rolling dispatch changes it continuously.
  */
 export function nextDispatchable(candidates, inFlight) {
-  const scope = (t) => (t.ownedPaths?.length ? t.ownedPaths : ["**"]);
+  const scope = (t) => (t.ownedPaths?.length ? t.ownedPaths : []);
   const busy = inFlight.flatMap(scope);
   return candidates.find((t) => !pathsCollide(scope(t), busy));
 }

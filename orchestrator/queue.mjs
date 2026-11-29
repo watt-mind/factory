@@ -162,6 +162,20 @@ for (const repo of repos) {
     );
   }
 
+  if (s.contention?.length) {
+    console.log(
+      c.yellow(`\n  Owned Paths lock contention (serializing parallel slots):`),
+    );
+    for (const b of s.contention.slice(0, 8)) {
+      const broadTag = b.broadPaths?.length
+        ? c.red(` [broad: ${b.broadPaths.join(", ")}]`)
+        : "";
+      const stateTag = b.state === "in_progress" ? "running" : "ready";
+      console.log(
+        `    ${b.identifier.padEnd(10)} (${stateTag}) collides with ${b.collidesWith.join(", ")}${broadTag}`,
+      );
+    }
+  }
   if (s.readyHeld) {
     console.log(
       c.dim(`\n  ready but held — waiting on another ticket, not on capacity:`),

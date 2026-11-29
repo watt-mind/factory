@@ -12,7 +12,11 @@ import { test, expect } from "bun:test";
 const expectEqual = (a, b, msg) => expect(a, msg).toEqual(b);
 const expectTrue = (v, msg) => expect(v, msg).toBeTruthy();
 import {
+  broadOwnedPaths,
+  duplicateOwnedPathsSections,
   hardPathConflicts,
+  isBroadOwnedPath,
+  ownedPathsContention,
   pathOverlaps,
   parseOwnedPaths,
   parseVerificationCommand,
@@ -126,11 +130,64 @@ test("missing section yields no paths (caller decides what that means)", () => {
   expectEqual(parseOwnedPaths("## Problem\n\nno paths here"), []);
 });
 
-test("effectiveOwnedPaths turns unparseable into the maximal glob, not a skip", () => {
-  expectEqual(effectiveOwnedPaths("## Problem\n\nno paths here"), ["**"]);
+test("effectiveOwnedPaths returns [] when unparseable so missing Owned Paths never lock the entire repo (GH-2492)", () => {
+  expectEqual(effectiveOwnedPaths("## Problem\n\nno paths here"), []);
   expectEqual(effectiveOwnedPaths("## Owned Paths\n\n- `app/api.ts`"), [
     "app/api.ts",
   ]);
+});
+
+test("parseOwnedPaths handles inline annotations and comma-separated backticked paths (GH-2492)", () => {
+  const desc = `## Owned Paths
+
+- \`src/a.ts\` — fix null guard
+- \`src/b.ts\`, \`src/c.ts\`
+- \`src/d.ts\`: update helper`;
+  expectEqual(parseOwnedPaths(desc), [
+    "src/a.ts",
+    "src/b.ts",
+    "src/c.ts",
+    "src/d.ts",
+  ]);
+});
+
+test("broadOwnedPaths, duplicateOwnedPathsSections, and ownedPathsContention detect parallel bottlenecks (GH-2492)", () => {
+  expect(isBroadOwnedPath("src/api.ts")).toBe(false);
+  expect(isBroadOwnedPath("Dockerfile")).toBe(false);
+  expect(isBroadOwnedPath("src/**")).toBe(true);
+  expect(isBroadOwnedPath("src/services")).toBe(true);
+  expect(isBroadOwnedPath("src/services/")).toBe(true);
+  expect(isBroadOwnedPath("dist/**", { allowGlobs: ["dist/**"] })).toBe(false);
+
+  const dupDesc = `## Owned Paths\n- \`src/**\`\n\n## Owned Paths\n- \`src/a.ts\``;
+  expectEqual(broadOwnedPaths(dupDesc), ["src/**"]);
+  expectEqual(duplicateOwnedPathsSections(dupDesc), 2);
+
+  const contention = ownedPathsContention(
+    [
+      {
+        identifier: "CLNT-1",
+        description: "## Owned Paths\n- `backend/services/**`",
+      },
+    ],
+    [
+      {
+        identifier: "CLNT-2",
+        description: "## Owned Paths\n- `backend/services/auth.py`",
+      },
+      {
+        identifier: "CLNT-3",
+        description: "## Owned Paths\n- `backend/services/billing.py`",
+      },
+      { identifier: "CLNT-4", description: "## Problem\nNo owned paths" },
+    ],
+  );
+  expectEqual(contention[0], {
+    identifier: "CLNT-1",
+    state: "in_progress",
+    broadPaths: ["backend/services/**"],
+    collidesWith: ["CLNT-2", "CLNT-3"],
+  });
 });
 
 test("identical and nested globs overlap", () => {
@@ -351,15 +408,14 @@ test("CW-363 and CLNT-609 are concurrent-safe (different repos, same globs)", ()
   expectTrue(pathsCollide(a, b), "same repo: must serialize");
 });
 
-test("nextDispatchable skips collisions but still picks up unparseable Owned Paths", () => {
+test("nextDispatchable skips collisions and does not treat unparseable Owned Paths as a whole-repo lock (GH-2492)", () => {
   const inFlight = [{ id: "A", ownedPaths: ["app/services/**"] }];
   const candidates = [
     { id: "B", ownedPaths: ["app/services/api.ts"] }, // collides
-    { id: "C", ownedPaths: [] }, // unparseable, but nothing else queued ahead of it collides
+    { id: "C", ownedPaths: [] }, // unparseable does not collide with A
     { id: "D", ownedPaths: ["docs/**"] }, // free
   ];
-  // C is treated as owning everything, so it collides with A (in flight) too — D is next in queue order and free.
-  expectEqual(nextDispatchable(candidates, inFlight)?.id, "D");
+  expectEqual(nextDispatchable(candidates, inFlight)?.id, "C");
 });
 
 test("unparseable Owned Paths still dispatches when nothing is in flight", () => {
@@ -367,10 +423,10 @@ test("unparseable Owned Paths still dispatches when nothing is in flight", () =>
   expectEqual(nextDispatchable(candidates, [])?.id, "C");
 });
 
-test("two unparseable-Owned-Paths tickets serialize against each other", () => {
+test("two unparseable-Owned-Paths tickets do not lock the entire repo against each other (GH-2492)", () => {
   const inFlight = [{ id: "A", ownedPaths: [] }];
   const candidates = [{ id: "B", ownedPaths: [] }];
-  expectEqual(nextDispatchable(candidates, inFlight), undefined);
+  expectEqual(nextDispatchable(candidates, inFlight)?.id, "B");
 });
 
 test("nothing dispatchable returns undefined rather than throwing", () => {
