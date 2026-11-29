@@ -778,3 +778,56 @@ test("gatherPulse skips recursive du -sk on healthy disks unless measureT3Worktr
     rmSync(t3Dir, { recursive: true, force: true });
   }
 });
+
+test("gatherPulse prefers async forge methods and runs GitHub probes concurrently (GH-2506)", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const delay = async (value) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, 25));
+    inFlight -= 1;
+    return value;
+  };
+
+  const asyncForge = {
+    prList() {
+      throw new Error("should use prListAsync");
+    },
+    runList() {
+      throw new Error("should use runListAsync");
+    },
+    prListAsync(_repo, { state }) {
+      if (state === "open") {
+        return delay([
+          {
+            number: 10,
+            title: "Async PR",
+            headRefName: "feat/x",
+            isDraft: false,
+            labels: [],
+            statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+          },
+        ]);
+      }
+      return delay([
+        { number: 9, mergedAt: new Date(Date.now() - 60_000).toISOString() },
+      ]);
+    },
+    runListAsync() {
+      return delay([{ databaseId: 1, status: "in_progress" }]);
+    },
+  };
+
+  const pulse = await gatherPulse({
+    port: deadPort(),
+    webPort: deadPort(),
+    fetchLinear: false,
+    forge: asyncForge,
+    workspaceProbe: testWorkspaceProbe,
+  });
+  expect(maxInFlight).toBe(3);
+  expect(pulse.prs.total).toBe(1);
+  expect(pulse.capacity.activeRuns).toBe(1);
+  expect(pulse.capacity.mergedLastHour).toBe(1);
+});
