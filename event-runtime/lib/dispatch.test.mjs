@@ -340,7 +340,7 @@ describe("dispatch planner refusals (WM-108, dispatch doc §§2–5)", () => {
     });
   });
 
-  test("an in-flight ticket with NO parseable Owned Paths owns everything (imported bias, §4)", () => {
+  test("an in-flight ticket with NO parseable Owned Paths does not lock the entire repo (GH-2492)", () => {
     const refusal = worktreeDispatchGate(
       { repo: "wt29", ticket: "WM-500" },
       openWorld({
@@ -352,10 +352,7 @@ describe("dispatch planner refusals (WM-108, dispatch doc §§2–5)", () => {
         ],
       }),
     );
-    expect(refusal).toEqual({
-      decision: "noop",
-      reason: "owned_paths_overlap",
-    });
+    expect(refusal).toBeNull();
   });
 
   test("disjoint Owned Paths do not refuse; the ticket's own In Progress row is ignored", () => {
