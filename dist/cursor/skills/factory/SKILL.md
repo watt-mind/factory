@@ -40,7 +40,7 @@ Match the user's request to **one** mode below, read its playbook (or invoke the
 - **Orchestrate (`../factory-orchestrate/SKILL.md`):** Interactive Swarm partitions, Arena bakeoffs in isolated sandboxes, or Producer -> Critic pipelines (distinct from `/factory-work` standing queue dispatch).
 - **Reflect (`../factory-reflect/SKILL.md`):** Mine the active session transcript via 3 read-only lenses + synthesizer into project-local `.claude/skills/`, `AGENTS.md`, or structural `Triage` tickets (distinct from harness `/factory-friction` and log metrics `/factory-retro`).
 - **Verify (`../factory-verify-create/SKILL.md`, `../factory-verify-maintain/SKILL.md`, `/factory-verify`):** Generate and maintain repo-local `.claude/skills/verify-<app>/` control skills and run pre-merge human-like E2E PR/branch verification.
-- **Baseline (`../factory-baseline/SKILL.md`, `/factory-baseline`):** Bootstrap or align a repository to Factory's `PC-01`…`PC-23` CI, security (`code-security.md`), worktree, and `AGENTS.md` baseline in one PR.
+- **Baseline (`../factory-baseline/SKILL.md`, `/factory-baseline`):** Bootstrap or align a repository to Factory's `PC-01`…`PC-24` CI, security (`code-security.md`), worktree, and `AGENTS.md` baseline in one PR.
 - **Ticket Spec (`../ticket-spec/SKILL.md`):** Turn a raw `Triage` ticket (Linear or GitHub Issues) into a self-contained, `ai:agent-ready` specification with `Owned Paths` and a Verification Command.
 - **Remote Handoff (`../factory-handoff/SKILL.md`):** Spec, file, and hand off an implementation task to the remote Factory runtime (`factory handoff`) instead of coding locally.
 

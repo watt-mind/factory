@@ -1,6 +1,6 @@
 ---
 name: factory-audit
-description: "Audit this repo against the project-conventions baseline (PC-01..PC-23); file gaps or apply with --fix. Invoke only when the user explicitly asks to run /factory-audit or the factory-audit workflow."
+description: "Audit this repo against the project-conventions baseline (PC-01..PC-24); file gaps or apply with --fix. Invoke only when the user explicitly asks to run /factory-audit or the factory-audit workflow."
 ---
 
 # factory-audit
@@ -13,7 +13,7 @@ Default target is the repo I'm currently in. Interpret $ARGUMENTS as a different
 
 ## 1. Grade every check
 
-Work through the **conformance table** — `PC-01` … `PC-23` — in order. That table is the source of truth for what's required; read it fresh each run rather than from memory, since it changes as the baseline grows.
+Work through the **conformance table** — `PC-01` … `PC-24` — in order. That table is the source of truth for what's required; read it fresh each run rather than from memory, since it changes as the baseline grows.
 
 For each check, record **PASS / FAIL / N/A** plus the evidence you actually observed: the command you ran and its relevant output, or the file and line. An unverified PASS is worse than a FAIL — it certifies something nobody checked.
 
