@@ -118,6 +118,7 @@ describe("agent and repository registry surfacing (OPS-212)", () => {
         github: "watt-mind/dispatchable",
         team: "CLNT",
         project: null,
+        memoryBank: null,
         controlPlane: null,
         base: "develop",
         deployBranch: "master",
