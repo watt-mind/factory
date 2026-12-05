@@ -508,6 +508,7 @@ describe("loadRepos reads the registry fields the operator surfaces need (OPS-29
       github: "watt-mind/full",
       team: "CLNT",
       project: "Full Project",
+      memoryBank: null,
       controlPlane: null,
       base: "develop",
       deployBranch: "master",
@@ -893,6 +894,7 @@ describe("reposView is what the control API serves", () => {
         "hasWorktreeUp",
         "hasWorktreeWarm",
         "maxInFlight",
+        "memoryBank",
         "mergeCi",
         "name",
         "ownedPathsPolicy",
@@ -1766,6 +1768,34 @@ describe("control_plane on a repo entry", () => {
     expect(reposView(loadRepos({ root: pinned }))[0].controlPlane).toBe(
       "github",
     );
+  });
+});
+
+describe("memory_bank on a repo entry", () => {
+  test("absent reads as null and publishes null in reposView", () => {
+    const root = factoryRoot("repos:\n  - name: a\n    path: /tmp/a\n");
+    const loaded = loadRepos({ root });
+    expect(loaded.get("a").memoryBank).toBeNull();
+    expect(reposView(loaded)[0].memoryBank).toBeNull();
+  });
+
+  test("valid slug is carried through to loadRepos and reposView", () => {
+    const root = factoryRoot(
+      "repos:\n  - name: a\n    path: /tmp/a\n    memory_bank: proj-legalease\n",
+    );
+    const loaded = loadRepos({ root });
+    expect(loaded.get("a").memoryBank).toBe("proj-legalease");
+    expect(reposView(loaded)[0].memoryBank).toBe("proj-legalease");
+  });
+
+  test("invalid or path-traversal memory_bank is rejected with RepoError", () => {
+    for (const bad of ["../other", "UPPER", "has space", ""]) {
+      const root = factoryRoot(
+        `repos:\n  - name: a\n    path: /tmp/a\n    memory_bank: ${JSON.stringify(bad)}\n`,
+      );
+      expect(() => loadRepos({ root })).toThrow(RepoError);
+      expect(() => loadRepos({ root })).toThrow(/repo a memory_bank must be/);
+    }
   });
 });
 

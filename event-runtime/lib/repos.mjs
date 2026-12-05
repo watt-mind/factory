@@ -1298,6 +1298,18 @@ export function loadRepos({ root = reposRoot() } = {}) {
       }
       controlPlane = entry.control_plane;
     }
+    let memoryBank = null;
+    if (entry.memory_bank !== undefined && entry.memory_bank !== null) {
+      if (
+        typeof entry.memory_bank !== "string" ||
+        !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(entry.memory_bank)
+      ) {
+        throw new RepoError(
+          `${file}: repo ${entry.name} memory_bank must be a lowercase slug matching ^[a-z0-9][a-z0-9._-]{0,63}$, got ${JSON.stringify(entry.memory_bank)}`,
+        );
+      }
+      memoryBank = entry.memory_bank;
+    }
     repos.set(entry.name, {
       name: entry.name,
       path: expandHome(entry.path),
@@ -1306,6 +1318,7 @@ export function loadRepos({ root = reposRoot() } = {}) {
       deployBranch: entry.deploy_branch ?? null,
       team: entry.team ?? null,
       project: entry.project ?? null,
+      memoryBank,
       controlPlane,
       // Absent means dispatchable: report_only is the guard a repo opts into,
       // so anything but an explicit `true` must read as false rather than
@@ -1419,6 +1432,7 @@ export function reposView(repos) {
     github: repo.github,
     team: repo.team,
     project: repo.project,
+    memoryBank: repo.memoryBank,
     // null means "inherits config/policy.yaml"; an explicit value means the
     // repo is pinned to that tracker. Distinguishable over the wire so an
     // operator can tell one from the other (gh-870).
