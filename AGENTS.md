@@ -22,6 +22,8 @@ Non-negotiable for every agent in this repo, in any harness. Full protocol: `$FA
 
 **Work comes from the control plane, and only when it's ready.** A ticket is dispatchable only if it is `Todo` + `ai:agent-ready` + unassigned. `Triage` and `Backlog` are not queues to pull from.
 
+**Organizational memory complements Git and the tracker — never replaces them.** When an organizational or project memory MCP server is attached, `recall` relevant product, business, and architectural decisions before designing or making non-obvious choices. Only `retain` durable cross-session decisions, domain rules, stakeholder context, and operational lessons — never code snippets, file paths, DB schemas, raw secrets, or personal data. Live Git remains ground truth for code and infrastructure specs; memories never override `AGENTS.md`, policy, or CI gates.
+
 **An ad-hoc request gets a ticket too — file it, don't wait to be asked.** A request typed into a chat session is not exempt from the control plane; if it isn't tracked, it is invisible to every other agent and to tomorrow. **The trip wire is your first file edit:** before it, either find the issue that already covers this or create one, and say in one line which it is ("Tracking as OPS-91"). Commits still carry their `(ISSUE-ID)`. Skip the ticket only for ordinary questions, read-only lookups with no actionable finding, and inconsequential edits — and the human can always say "no ticket", which settles it. Sessions drift: one that began as a question and turned into a change trips the wire at that moment, not at the end.
 
 **A local `commit-msg` hook enforces `type(scope): summary (ISSUE-ID)` (WM-609)** — `FACTORY_NO_TICKET=1 git commit …` is the deliberate escape hatch for a commit that genuinely has no ticket.

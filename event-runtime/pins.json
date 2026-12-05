@@ -31,7 +31,7 @@
       "commands/factory-verify-deploy.md": "sha256:4d23e07c53fe542b2df59d692deca339a47bb779987a8f7e772233db328cfdca",
       "commands/factory-verify.md": "sha256:7da699d565e0b05ccec4976a77673f1294e2d711845980651539893e01b1550c",
       "commands/factory-work.md": "sha256:73d9ab8ee4d342e8bca9bb9ac0b611825da551f360bb0c0e1b970052b075a2a5",
-      "floor.md": "sha256:7af98e72caf8ced74367a74381c0e5bc6205dd2020536a5ab374b3dea12d4fd6",
+      "floor.md": "sha256:60b3382fcaf9a7ce42d2754a9619cebee1e86c0499db38c59dcf3f36d132e390",
       "skills/factory-arena/SKILL.md": "sha256:f7ab16152347e651f681a17dc041a08fbb060b7a0c2b2fd7b7e059089c548742",
       "skills/factory-baseline/SKILL.md": "sha256:68b4af64d32f11b9eee241e4e04e670f59164cb08427bb93e2f5af7410f005b5",
       "skills/factory-baseline/references/code-security.md": "sha256:3dfeb5a4bd0c13882a731c19dfee61ebad9918a0c594a059f42c9c01dacecf78",
@@ -42,7 +42,7 @@
       "skills/factory-how/SKILL.md": "sha256:4c73cb68c6fb3bae9cc03d7c3a052b26a087c4888c4ea7361a871cad44b51211",
       "skills/factory-no-comments/SKILL.md": "sha256:3438164377c0d70a24b8fb6db89f08f26e40aae38a0da35c32ea6079a1095f6c",
       "skills/factory-orchestrate/SKILL.md": "sha256:c7bdb2af0471d90f1b50d7e886244c5d49007e1a314d51a8bff8c53d06c949cc",
-      "skills/factory-reflect/SKILL.md": "sha256:ebf92cfd447c5ec4d4502c2b6703b12dced9f0379486e51a804be8d7fb69bf5e",
+      "skills/factory-reflect/SKILL.md": "sha256:14d4f7b5f3b16d32f69c6f34132c6b07d69e79a7848f83d1fb2a9eb10fe60a3f",
       "skills/factory-reflect/references/divergent-reviewer.md": "sha256:93a0cb603a89027d0561c423d8741a02928dbc3c00353aec71809ce5aef03c66",
       "skills/factory-reflect/references/judgment-reviewer.md": "sha256:407675f9fd74b93448697ca4616829489f279e8bde3cd455af4b8fbe0cc693ca",
       "skills/factory-reflect/references/synthesizer.md": "sha256:8663607f9fe01f56a0099747068af2713b2866919364e4e853952bbad6108fb6",
@@ -85,7 +85,7 @@
       "skills/factory-verify-create/references/feature-map-example/README.md": "sha256:2673c1ca04faf84875401688965ae074ea845b287c15b37975928b736a59cb7a",
       "skills/factory-verify-create/references/feature-map-example/create-note.md": "sha256:90ffb65b4bbca4d3a679837e498d485cd30bd63bce5b4cfbfb24ff3002dce295",
       "skills/factory-verify-maintain/SKILL.md": "sha256:0dbb902e74c6710a7a2bf7dcb52259bcb356e8177091dc110006edcd97ee645a",
-      "skills/factory-why/SKILL.md": "sha256:39a7274ca62268f7fed0c8e4def145c9d0193fc1b58660b873c291f05c96fb9a",
+      "skills/factory-why/SKILL.md": "sha256:eae09e229b393509a27aed3bf68b924074b50327e0ad89d7b79161f037aabf3e",
       "skills/factory/SKILL.md": "sha256:1c9b31aa92ddada90b90d5373b751f1293842db3f64da2e860b94f34fcce9eb1",
       "skills/factory/playbooks/bug-fix.md": "sha256:6ec8ef625c042a6e0a108ad08a724a62f6b573908af28c7825bf48e7966bda67",
       "skills/factory/playbooks/feature.md": "sha256:cbb1bcaa767d4162f8de4113eea3b743463a8ee262ff2b80523673069215da7e",
@@ -113,7 +113,7 @@
       "skills/principle-test-behavior-not-implementation/SKILL.md": "sha256:2e159d33249ea859ce8623b921c479bc4b8145b6f53f9473907059af8cd954a1",
       "skills/principle-type-system-discipline/SKILL.md": "sha256:34836129eae9ca37c3482b53ba749e5dab1bce4ad493863f59d06f7040b681c2",
       "skills/principles/SKILL.md": "sha256:1ad930fbb3f0599113c0f5fb55d1093444f1c76bcfd427de00ee8e54b3cb4075",
-      "skills/ticket-spec/SKILL.md": "sha256:3652b3d56316fe7b5c2422a635fdcf86bb0afb181dc06ed81eac4d44467da8a8"
+      "skills/ticket-spec/SKILL.md": "sha256:215b75d4faa92f930a765a1f0825e3288cd63ff339b4daa2043603f02ab2f6c3"
     }
   }
 }
