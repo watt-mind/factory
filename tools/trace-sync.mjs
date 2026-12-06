@@ -47,10 +47,14 @@ export const DEFAULT_R2_BUCKET = "wm-session-traces";
 export const DEFAULT_LOCAL_RETENTION_DAYS = 30;
 export const DEFAULT_MAX_TOOL_SPANS = 50;
 export const DEFAULT_MAX_TEXT_CHARS = 4000;
+export const DEFAULT_CONCURRENCY = 12;
+export const DEFAULT_CHUNK_SIZE = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const LOCK_STALE_MS = 6 * 60 * 60 * 1000;
 const HEX64 = /^[a-f0-9]{64}$/;
 const MAX_BATCH_BYTES = 450 * 1024;
 const MAX_BATCH_EVENTS = 25;
+const LANGFUSE_PUSH_CONCURRENCY = 4;
 
 /** Parse a KEY=VALUE env file (ignoring comments and blank lines). */
 export function parseEnvFile(text) {
@@ -132,6 +136,22 @@ export function loadTraceSyncConfig({
       ? retentionRaw
       : DEFAULT_LOCAL_RETENTION_DAYS;
 
+  const concurrencyRaw = Number(
+    get("TRACE_SYNC_CONCURRENCY", String(DEFAULT_CONCURRENCY)),
+  );
+  const concurrency =
+    Number.isFinite(concurrencyRaw) && concurrencyRaw >= 1
+      ? Math.max(1, Math.min(64, Math.trunc(concurrencyRaw)))
+      : DEFAULT_CONCURRENCY;
+
+  const chunkSizeRaw = Number(
+    get("TRACE_SYNC_CHUNK_SIZE", String(DEFAULT_CHUNK_SIZE)),
+  );
+  const chunkSize =
+    Number.isFinite(chunkSizeRaw) && chunkSizeRaw >= 1
+      ? Math.max(1, Math.min(500, Math.trunc(chunkSizeRaw)))
+      : DEFAULT_CHUNK_SIZE;
+
   const host = (
     get("TRACE_SYNC_HOST") || os.hostname().replace(/\.local$/, "")
   ).trim();
@@ -146,6 +166,8 @@ export function loadTraceSyncConfig({
     host,
     user,
     localRetentionDays,
+    concurrency,
+    chunkSize,
     r2: {
       bucket: get("TRACE_SYNC_R2_BUCKET", DEFAULT_R2_BUCKET),
       endpoint: get("TRACE_SYNC_R2_ENDPOINT").replace(/\/+$/, ""),
@@ -795,7 +817,8 @@ export async function pushToLangfuse(
   if (current.length > 0) chunks.push(current);
 
   let pushed = 0;
-  for (const batch of chunks) {
+  let firstErr = null;
+  await runPool(chunks, LANGFUSE_PUSH_CONCURRENCY, async (batch) => {
     const body = JSON.stringify({ batch });
     let lastErr = null;
     for (let attempt = 1; attempt <= 3; attempt++) {
@@ -841,8 +864,9 @@ export async function pushToLangfuse(
       }
       if (attempt < 3) await Bun.sleep(250 * attempt);
     }
-    if (lastErr) throw lastErr;
-  }
+    if (lastErr && !firstErr) firstErr = lastErr;
+  });
+  if (firstErr) throw firstErr;
   return { pushed, chunks: chunks.length };
 }
 
@@ -964,6 +988,103 @@ function createS3Client(r2) {
   });
 }
 
+async function runPool(items, concurrency, worker) {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(concurrency || 1, items.length));
+  let idx = 0;
+  const runners = Array.from({ length: limit }, async () => {
+    while (true) {
+      const i = idx++;
+      if (i >= items.length) return;
+      await worker(items[i], i);
+    }
+  });
+  await Promise.all(runners);
+}
+
+async function writeS3WithRetry(s3Client, key, data, opts) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await s3Client.write(key, data, opts);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3) await Bun.sleep(250 * attempt);
+    }
+  }
+  throw lastErr;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+export function acquireSyncLock(lockPath, nowMs = Date.now()) {
+  mkdirSync(path.dirname(lockPath), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: process.pid,
+          startedAt: new Date(nowMs).toISOString(),
+        }),
+        { flag: "wx", mode: 0o600 },
+      );
+      return { acquired: true };
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      let holderPid = null;
+      let startedMs = NaN;
+      try {
+        const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+        if (Number.isInteger(parsed?.pid)) holderPid = parsed.pid;
+        if (parsed?.startedAt) startedMs = Date.parse(parsed.startedAt);
+      } catch {
+        // Corrupt or truncated lock file; fall back to mtime check.
+      }
+      if (!Number.isFinite(startedMs)) {
+        try {
+          startedMs = statSync(lockPath).mtimeMs;
+        } catch {
+          startedMs = nowMs;
+        }
+      }
+      const ageMs = Math.max(0, nowMs - startedMs);
+      if (
+        holderPid !== null &&
+        isPidAlive(holderPid) &&
+        ageMs < LOCK_STALE_MS
+      ) {
+        return { acquired: false, holderPid };
+      }
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // Lock removed concurrently; retry acquire.
+      }
+    }
+  }
+  return { acquired: false, holderPid: null };
+}
+
+export function releaseSyncLock(lockPath) {
+  try {
+    const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+    if (parsed?.pid !== process.pid) return;
+    unlinkSync(lockPath);
+  } catch {
+    // Already absent or unreadable.
+  }
+}
+
 /**
  * Execute one end-to-end trace-sync pass (R2 raw backup + Langfuse push + optional prune).
  */
@@ -974,330 +1095,402 @@ export async function runTraceSync({
   force = false,
   pruneLocal = false,
   retentionDays = config.localRetentionDays,
+  concurrency = config.concurrency ?? DEFAULT_CONCURRENCY,
+  chunkSize = config.chunkSize ?? DEFAULT_CHUNK_SIZE,
   r2Only = false,
   langfuseOnly = false,
   s3Client = createS3Client(config.r2),
   fetchFn = fetch,
   nowMs = Date.now(),
 } = {}) {
-  const state = loadState(config.statePath);
-  const items = discoverTraceFiles({
-    homeDir,
-    extraSources: config.extraSources,
-  });
-
-  const byHarness = {};
-  const bumpHarness = (harness, patch) => {
-    const cur = byHarness[harness] ?? {
-      files: 0,
-      bytesRaw: 0,
-      bytesCompressed: 0,
-      rawUploaded: 0,
-      tracesPushed: 0,
-      prunedFiles: 0,
-      prunedBytes: 0,
-      errors: 0,
-    };
-    for (const [k, v] of Object.entries(patch)) {
-      cur[k] = (cur[k] ?? 0) + v;
-    }
-    byHarness[harness] = cur;
-  };
-
-  let rawUploaded = 0;
-  let langfusePushed = 0;
-  let errorCount = 0;
-  const errors = [];
-  const pendingEventsByProject = {
-    employees: [],
-    factory: [],
-    bots: [],
-  };
-  const pendingLangfuseUpdates = [];
-
-  for (const item of items) {
-    bumpHarness(item.harness, { files: 1, bytesRaw: item.size });
-    const prev = state.files[item.absPath];
-    const unchangedMeta =
-      !force &&
-      prev &&
-      prev.mtimeMs === item.mtimeMs &&
-      prev.size === item.size;
-
-    const needsR2Check =
-      !langfuseOnly &&
-      s3Client &&
-      (!unchangedMeta || !prev?.r2Key || prev?.r2Sha256 !== prev?.sha256);
-    const needsLangfuseCheck =
-      !r2Only &&
-      config.langfuse.url &&
-      (!unchangedMeta ||
-        !prev?.langfuseSha256 ||
-        prev?.langfuseSha256 !== prev?.sha256);
-
-    if (!needsR2Check && !needsLangfuseCheck) {
-      if (prev?.bytesCompressed) {
-        bumpHarness(item.harness, { bytesCompressed: prev.bytesCompressed });
-      }
-      continue;
-    }
-
-    let rawBytes;
-    try {
-      rawBytes = readFileSync(item.absPath);
-    } catch (err) {
-      errorCount++;
-      bumpHarness(item.harness, { errors: 1 });
-      errors.push(`read ${item.absPath}: ${err.message}`);
-      continue;
-    }
-
-    const sha256 = createHash("sha256").update(rawBytes).digest("hex");
-    let r2Key = prev?.r2Key || null;
-    let r2Sha256 = prev?.r2Sha256 || null;
-    let r2UploadedAt = prev?.r2UploadedAt || null;
-    let bytesCompressed = prev?.bytesCompressed || 0;
-
-    if (!langfuseOnly && s3Client && (force || r2Sha256 !== sha256 || !r2Key)) {
-      const targetKey = formatRawR2Key({
+  const lockPath =
+    !dryRun && config.statePath ? `${config.statePath}.lock` : null;
+  if (lockPath) {
+    const lockRes = acquireSyncLock(lockPath, nowMs);
+    if (!lockRes.acquired) {
+      return {
+        ok: true,
+        skippedLocked: true,
+        holderPid: lockRes.holderPid,
+        at: new Date(nowMs).toISOString(),
+        timestampSec: Math.floor(nowMs / 1000),
         host: config.host,
-        user: item.userId || config.user,
-        source: item.source,
-        mtimeMs: item.mtimeMs,
-        relPath: item.relPath,
-      });
-      const gz = Bun.gzipSync(rawBytes);
-      if (!dryRun) {
+        user: config.user,
+        dryRun,
+        filesDiscovered: 0,
+        rawUploaded: 0,
+        langfusePushed: 0,
+        prunedFiles: 0,
+        prunedBytes: 0,
+        skippedUnverified: 0,
+        errors: 0,
+        errorSamples: [],
+        byHarness: {},
+      };
+    }
+  }
+
+  try {
+    const effectiveConcurrency = Math.max(
+      1,
+      Math.min(64, Number(concurrency) || DEFAULT_CONCURRENCY),
+    );
+    const effectiveChunkSize = Math.max(
+      1,
+      Math.min(500, Number(chunkSize) || DEFAULT_CHUNK_SIZE),
+    );
+    const state = loadState(config.statePath);
+    const items = discoverTraceFiles({
+      homeDir,
+      extraSources: config.extraSources,
+    });
+
+    const byHarness = {};
+    const bumpHarness = (harness, patch) => {
+      const cur = byHarness[harness] ?? {
+        files: 0,
+        bytesRaw: 0,
+        bytesCompressed: 0,
+        rawUploaded: 0,
+        tracesPushed: 0,
+        prunedFiles: 0,
+        prunedBytes: 0,
+        errors: 0,
+      };
+      for (const [k, v] of Object.entries(patch)) {
+        cur[k] = (cur[k] ?? 0) + v;
+      }
+      byHarness[harness] = cur;
+    };
+
+    let rawUploaded = 0;
+    let langfusePushed = 0;
+    let errorCount = 0;
+    const errors = [];
+
+    for (let start = 0; start < items.length; start += effectiveChunkSize) {
+      const slice = items.slice(start, start + effectiveChunkSize);
+      const workItems = [];
+      for (const item of slice) {
+        bumpHarness(item.harness, { files: 1, bytesRaw: item.size });
+        const prev = state.files[item.absPath];
+        const unchangedMeta =
+          !force &&
+          prev &&
+          prev.mtimeMs === item.mtimeMs &&
+          prev.size === item.size;
+
+        const needsR2Check =
+          !langfuseOnly &&
+          s3Client &&
+          (!unchangedMeta || !prev?.r2Key || prev?.r2Sha256 !== prev?.sha256);
+        const needsLangfuseCheck =
+          !r2Only &&
+          config.langfuse.url &&
+          (!unchangedMeta ||
+            !prev?.langfuseSha256 ||
+            prev?.langfuseSha256 !== prev?.sha256);
+
+        if (!needsR2Check && !needsLangfuseCheck) {
+          if (prev?.bytesCompressed) {
+            bumpHarness(item.harness, {
+              bytesCompressed: prev.bytesCompressed,
+            });
+          }
+          continue;
+        }
+        workItems.push(item);
+      }
+
+      if (workItems.length === 0) continue;
+
+      const chunkEventsByProject = {
+        employees: [],
+        factory: [],
+        bots: [],
+      };
+      const chunkLangfuseUpdates = [];
+
+      await runPool(workItems, effectiveConcurrency, async (item) => {
+        const prev = state.files[item.absPath];
+        let rawBytes;
         try {
-          await s3Client.write(targetKey, gz, { type: "application/gzip" });
-          r2Key = targetKey;
-          r2Sha256 = sha256;
-          r2UploadedAt = new Date(nowMs).toISOString();
-          bytesCompressed = gz.byteLength;
-          rawUploaded++;
-          bumpHarness(item.harness, { rawUploaded: 1, bytesCompressed });
+          rawBytes = readFileSync(item.absPath);
         } catch (err) {
           errorCount++;
           bumpHarness(item.harness, { errors: 1 });
-          errors.push(`r2 upload ${targetKey}: ${err.message}`);
+          errors.push(`read ${item.absPath}: ${err.message}`);
+          return;
         }
-      } else {
-        r2Key = targetKey;
-        r2Sha256 = sha256;
-        r2UploadedAt = new Date(nowMs).toISOString();
-        bytesCompressed = gz.byteLength;
-        rawUploaded++;
-        bumpHarness(item.harness, { rawUploaded: 1, bytesCompressed });
-      }
-    } else if (bytesCompressed) {
-      bumpHarness(item.harness, { bytesCompressed });
-    }
 
-    const langfuseSha256 = prev?.langfuseSha256 || null;
-    if (
-      !r2Only &&
-      config.langfuse.url &&
-      (force || langfuseSha256 !== sha256)
-    ) {
-      try {
-        const text = rawBytes.toString("utf8");
-        const summary = summarizeTranscript(item, text);
-        const batch = buildLangfuseBatch(item, summary, {
-          host: config.host,
-          defaultUser: config.user,
-          sha256,
-        });
-        const projKey = pendingEventsByProject[item.project]
-          ? item.project
-          : "employees";
-        pendingEventsByProject[projKey].push(...batch);
-        pendingLangfuseUpdates.push({
-          absPath: item.absPath,
-          harness: summary.harness,
-          sha256,
-          projKey,
-        });
-      } catch (err) {
-        errorCount++;
-        bumpHarness(item.harness, { errors: 1 });
-        errors.push(`parse ${item.absPath}: ${err.message}`);
-      }
-    }
+        const sha256 = createHash("sha256").update(rawBytes).digest("hex");
+        let r2Key = prev?.r2Key || null;
+        let r2Sha256 = prev?.r2Sha256 || null;
+        let r2UploadedAt = prev?.r2UploadedAt || null;
+        let bytesCompressed = prev?.bytesCompressed || 0;
 
-    state.files[item.absPath] = {
-      mtimeMs: item.mtimeMs,
-      size: item.size,
-      sha256,
-      r2Key,
-      r2Sha256,
-      bytesCompressed,
-      r2UploadedAt,
-      langfuseSha256,
-      langfusePushedAt: prev?.langfusePushedAt || null,
-    };
-  }
-
-  // Push accumulated Langfuse batches per project
-  for (const [projKey, events] of Object.entries(pendingEventsByProject)) {
-    if (events.length === 0) continue;
-    const creds = config.langfuse.projects[projKey];
-    if (!creds?.publicKey || !creds?.secretKey) continue;
-    try {
-      if (!dryRun) {
-        await pushToLangfuse(
-          {
-            url: config.langfuse.url,
-            publicKey: creds.publicKey,
-            secretKey: creds.secretKey,
-          },
-          events,
-          { fetchFn },
-        );
-      }
-      const tracesForProj = pendingLangfuseUpdates.filter(
-        (u) => u.projKey === projKey,
-      );
-      for (const u of tracesForProj) {
-        langfusePushed++;
-        bumpHarness(u.harness, { tracesPushed: 1 });
-        if (state.files[u.absPath]) {
-          state.files[u.absPath].langfuseSha256 = u.sha256;
-          state.files[u.absPath].langfusePushedAt = new Date(
-            nowMs,
-          ).toISOString();
-        }
-      }
-    } catch (err) {
-      errorCount++;
-      errors.push(`langfuse push (${projKey}): ${err.message}`);
-    }
-  }
-
-  // Event-runtime snapshot (runtime.db + content-addressed artifacts)
-  if (!langfuseOnly && s3Client) {
-    const rt = discoverEventRuntime({ homeDir });
-    if (
-      rt.dbFile &&
-      (force ||
-        !state.runtimeDb ||
-        state.runtimeDb.mtimeMs !== rt.dbMtimeMs ||
-        state.runtimeDb.size !== rt.dbSize ||
-        (state.runtimeDb.walMtimeMs ?? 0) !== rt.walMtimeMs ||
-        (state.runtimeDb.walSize ?? 0) !== rt.walSize)
-    ) {
-      const tmpDir = mkdtempSync(path.join(os.tmpdir(), "factory-trace-sync-"));
-      const tmpDb = path.join(tmpDir, "runtime.db");
-      try {
-        if (!dryRun) {
-          backupDatabase(rt.dbFile, tmpDb);
-          const dbGz = Bun.gzipSync(readFileSync(tmpDb));
-          const day = new Date(nowMs).toISOString().slice(0, 10);
-          const dbKey = `raw/${config.host}/${config.user}/event-runtime/${day}/runtime.db.gz`;
-          await s3Client.write(dbKey, dbGz, { type: "application/gzip" });
-          state.runtimeDb = {
-            mtimeMs: rt.dbMtimeMs,
-            size: rt.dbSize,
-            walMtimeMs: rt.walMtimeMs,
-            walSize: rt.walSize,
-            r2Key: dbKey,
-            bytesCompressed: dbGz.byteLength,
-            uploadedAt: new Date(nowMs).toISOString(),
-          };
-          rawUploaded++;
-          bumpHarness("event-runtime", {
-            files: 1,
-            bytesRaw: rt.dbSize,
-            bytesCompressed: dbGz.byteLength,
-            rawUploaded: 1,
+        if (
+          !langfuseOnly &&
+          s3Client &&
+          (force || r2Sha256 !== sha256 || !r2Key)
+        ) {
+          const targetKey = formatRawR2Key({
+            host: config.host,
+            user: item.userId || config.user,
+            source: item.source,
+            mtimeMs: item.mtimeMs,
+            relPath: item.relPath,
           });
+          const gz = Bun.gzipSync(rawBytes);
+          if (!dryRun) {
+            try {
+              await writeS3WithRetry(s3Client, targetKey, gz, {
+                type: "application/gzip",
+              });
+              r2Key = targetKey;
+              r2Sha256 = sha256;
+              r2UploadedAt = new Date(nowMs).toISOString();
+              bytesCompressed = gz.byteLength;
+              rawUploaded++;
+              bumpHarness(item.harness, { rawUploaded: 1, bytesCompressed });
+            } catch (err) {
+              errorCount++;
+              bumpHarness(item.harness, { errors: 1 });
+              errors.push(`r2 upload ${targetKey}: ${err.message}`);
+            }
+          } else {
+            r2Key = targetKey;
+            r2Sha256 = sha256;
+            r2UploadedAt = new Date(nowMs).toISOString();
+            bytesCompressed = gz.byteLength;
+            rawUploaded++;
+            bumpHarness(item.harness, { rawUploaded: 1, bytesCompressed });
+          }
+        } else if (bytesCompressed) {
+          bumpHarness(item.harness, { bytesCompressed });
         }
-      } catch (err) {
-        errorCount++;
-        bumpHarness("event-runtime", { errors: 1 });
-        errors.push(`event-runtime db backup: ${err.message}`);
-      } finally {
-        if (existsSync(tmpDir))
-          rmSync(tmpDir, { recursive: true, force: true });
-      }
-    }
 
-    for (const art of rt.artifacts) {
-      if (!force && state.artifacts[art.sha256]) continue;
-      try {
-        const gz = Bun.gzipSync(readFileSync(art.absPath));
-        const artKey = `raw/${config.host}/${config.user}/event-runtime/artifacts/${art.sha256}.gz`;
-        if (!dryRun) {
-          await s3Client.write(artKey, gz, { type: "application/gzip" });
-          state.artifacts[art.sha256] = {
-            r2Key: artKey,
-            size: art.size,
-            bytesCompressed: gz.byteLength,
-          };
+        const langfuseSha256 = prev?.langfuseSha256 || null;
+        if (
+          !r2Only &&
+          config.langfuse.url &&
+          (force || langfuseSha256 !== sha256)
+        ) {
+          try {
+            const text = rawBytes.toString("utf8");
+            const summary = summarizeTranscript(item, text);
+            const batch = buildLangfuseBatch(item, summary, {
+              host: config.host,
+              defaultUser: config.user,
+              sha256,
+            });
+            const projKey = chunkEventsByProject[item.project]
+              ? item.project
+              : "employees";
+            chunkEventsByProject[projKey].push(...batch);
+            chunkLangfuseUpdates.push({
+              absPath: item.absPath,
+              harness: summary.harness,
+              sha256,
+              projKey,
+            });
+          } catch (err) {
+            errorCount++;
+            bumpHarness(item.harness, { errors: 1 });
+            errors.push(`parse ${item.absPath}: ${err.message}`);
+          }
         }
-        rawUploaded++;
-        bumpHarness("event-runtime", {
-          files: 1,
-          bytesRaw: art.size,
-          bytesCompressed: gz.byteLength,
-          rawUploaded: 1,
-        });
-      } catch (err) {
-        errorCount++;
-        bumpHarness("event-runtime", { errors: 1 });
-        errors.push(`event-runtime artifact ${art.sha256}: ${err.message}`);
+
+        state.files[item.absPath] = {
+          mtimeMs: item.mtimeMs,
+          size: item.size,
+          sha256,
+          r2Key,
+          r2Sha256,
+          bytesCompressed,
+          r2UploadedAt,
+          langfuseSha256,
+          langfusePushedAt: prev?.langfusePushedAt || null,
+        };
+      });
+
+      for (const [projKey, events] of Object.entries(chunkEventsByProject)) {
+        if (events.length === 0) continue;
+        const creds = config.langfuse.projects[projKey];
+        if (!creds?.publicKey || !creds?.secretKey) continue;
+        try {
+          if (!dryRun) {
+            await pushToLangfuse(
+              {
+                url: config.langfuse.url,
+                publicKey: creds.publicKey,
+                secretKey: creds.secretKey,
+              },
+              events,
+              { fetchFn },
+            );
+          }
+          const tracesForProj = chunkLangfuseUpdates.filter(
+            (u) => u.projKey === projKey,
+          );
+          for (const u of tracesForProj) {
+            langfusePushed++;
+            bumpHarness(u.harness, { tracesPushed: 1 });
+            if (state.files[u.absPath]) {
+              state.files[u.absPath].langfuseSha256 = u.sha256;
+              state.files[u.absPath].langfusePushedAt = new Date(
+                nowMs,
+              ).toISOString();
+            }
+          }
+        } catch (err) {
+          errorCount++;
+          errors.push(`langfuse push (${projKey}): ${err.message}`);
+        }
       }
-    }
-  }
 
-  let pruneResult = { prunedFiles: 0, prunedBytes: 0, skippedUnverified: 0 };
-  if (pruneLocal) {
-    pruneResult = await pruneLocalFiles(items, state.files, s3Client, {
-      retentionDays,
-      nowMs,
-      dryRun,
-    });
-  }
-
-  const summary = {
-    ok: errorCount === 0,
-    at: new Date(nowMs).toISOString(),
-    timestampSec: Math.floor(nowMs / 1000),
-    host: config.host,
-    user: config.user,
-    dryRun,
-    filesDiscovered: items.length,
-    rawUploaded,
-    langfusePushed,
-    prunedFiles: pruneResult.prunedFiles,
-    prunedBytes: pruneResult.prunedBytes,
-    skippedUnverified: pruneResult.skippedUnverified,
-    errors: errorCount,
-    errorSamples: errors.slice(0, 10),
-    byHarness,
-  };
-
-  if (!dryRun) {
-    state.lastRun = summary;
-    saveStateAtomic(config.statePath, state);
-    if (s3Client) {
-      try {
-        await s3Client.write(
-          `_manifests/${config.host}.json`,
-          JSON.stringify(summary, null, 2),
-          { type: "application/json" },
-        );
-      } catch (err) {
-        errorCount++;
-        summary.ok = false;
-        summary.errors = errorCount;
-        summary.errorSamples.push(`manifest upload: ${err.message}`);
-        state.lastRun = summary;
+      if (!dryRun) {
         saveStateAtomic(config.statePath, state);
       }
     }
-  }
 
-  return summary;
+    // Event-runtime snapshot (runtime.db + content-addressed artifacts)
+    if (!langfuseOnly && s3Client) {
+      const rt = discoverEventRuntime({ homeDir });
+      if (
+        rt.dbFile &&
+        (force ||
+          !state.runtimeDb ||
+          state.runtimeDb.mtimeMs !== rt.dbMtimeMs ||
+          state.runtimeDb.size !== rt.dbSize ||
+          (state.runtimeDb.walMtimeMs ?? 0) !== rt.walMtimeMs ||
+          (state.runtimeDb.walSize ?? 0) !== rt.walSize)
+      ) {
+        const tmpDir = mkdtempSync(
+          path.join(os.tmpdir(), "factory-trace-sync-"),
+        );
+        const tmpDb = path.join(tmpDir, "runtime.db");
+        try {
+          if (!dryRun) {
+            backupDatabase(rt.dbFile, tmpDb);
+            const dbGz = Bun.gzipSync(readFileSync(tmpDb));
+            const day = new Date(nowMs).toISOString().slice(0, 10);
+            const dbKey = `raw/${config.host}/${config.user}/event-runtime/${day}/runtime.db.gz`;
+            await writeS3WithRetry(s3Client, dbKey, dbGz, {
+              type: "application/gzip",
+            });
+            state.runtimeDb = {
+              mtimeMs: rt.dbMtimeMs,
+              size: rt.dbSize,
+              walMtimeMs: rt.walMtimeMs,
+              walSize: rt.walSize,
+              r2Key: dbKey,
+              bytesCompressed: dbGz.byteLength,
+              uploadedAt: new Date(nowMs).toISOString(),
+            };
+            rawUploaded++;
+            bumpHarness("event-runtime", {
+              files: 1,
+              bytesRaw: rt.dbSize,
+              bytesCompressed: dbGz.byteLength,
+              rawUploaded: 1,
+            });
+          }
+        } catch (err) {
+          errorCount++;
+          bumpHarness("event-runtime", { errors: 1 });
+          errors.push(`event-runtime db backup: ${err.message}`);
+        } finally {
+          if (existsSync(tmpDir))
+            rmSync(tmpDir, { recursive: true, force: true });
+        }
+      }
+
+      const pendingArts = rt.artifacts.filter(
+        (art) => force || !state.artifacts[art.sha256],
+      );
+      await runPool(pendingArts, effectiveConcurrency, async (art) => {
+        try {
+          const gz = Bun.gzipSync(readFileSync(art.absPath));
+          const artKey = `raw/${config.host}/${config.user}/event-runtime/artifacts/${art.sha256}.gz`;
+          if (!dryRun) {
+            await writeS3WithRetry(s3Client, artKey, gz, {
+              type: "application/gzip",
+            });
+            state.artifacts[art.sha256] = {
+              r2Key: artKey,
+              size: art.size,
+              bytesCompressed: gz.byteLength,
+            };
+          }
+          rawUploaded++;
+          bumpHarness("event-runtime", {
+            files: 1,
+            bytesRaw: art.size,
+            bytesCompressed: gz.byteLength,
+            rawUploaded: 1,
+          });
+        } catch (err) {
+          errorCount++;
+          bumpHarness("event-runtime", { errors: 1 });
+          errors.push(`event-runtime artifact ${art.sha256}: ${err.message}`);
+        }
+      });
+    }
+
+    let pruneResult = { prunedFiles: 0, prunedBytes: 0, skippedUnverified: 0 };
+    if (pruneLocal) {
+      pruneResult = await pruneLocalFiles(items, state.files, s3Client, {
+        retentionDays,
+        nowMs,
+        dryRun,
+      });
+    }
+
+    const summary = {
+      ok: errorCount === 0,
+      at: new Date(nowMs).toISOString(),
+      timestampSec: Math.floor(nowMs / 1000),
+      host: config.host,
+      user: config.user,
+      dryRun,
+      filesDiscovered: items.length,
+      rawUploaded,
+      langfusePushed,
+      prunedFiles: pruneResult.prunedFiles,
+      prunedBytes: pruneResult.prunedBytes,
+      skippedUnverified: pruneResult.skippedUnverified,
+      errors: errorCount,
+      errorSamples: errors.slice(0, 10),
+      byHarness,
+    };
+
+    if (!dryRun) {
+      state.lastRun = summary;
+      saveStateAtomic(config.statePath, state);
+      if (s3Client) {
+        try {
+          await writeS3WithRetry(
+            s3Client,
+            `_manifests/${config.host}.json`,
+            JSON.stringify(summary, null, 2),
+            { type: "application/json" },
+          );
+        } catch (err) {
+          errorCount++;
+          summary.ok = false;
+          summary.errors = errorCount;
+          summary.errorSamples.push(`manifest upload: ${err.message}`);
+          state.lastRun = summary;
+          saveStateAtomic(config.statePath, state);
+        }
+      }
+    }
+
+    return summary;
+  } finally {
+    if (lockPath) releaseSyncLock(lockPath);
+  }
 }
 
 /**
@@ -1556,6 +1749,10 @@ export async function main(argv = process.argv.slice(2)) {
 
   if (json) {
     console.log(JSON.stringify(summary, null, 2));
+  } else if (summary.skippedLocked) {
+    console.log(
+      `trace-sync (${summary.host}): skipped — locked by pid ${summary.holderPid ?? "unknown"}`,
+    );
   } else {
     console.log(
       `trace-sync (${summary.host}): discovered=${summary.filesDiscovered} rawUploaded=${summary.rawUploaded} langfusePushed=${summary.langfusePushed} pruned=${summary.prunedFiles} (${summary.prunedBytes}B) errors=${summary.errors}`,
