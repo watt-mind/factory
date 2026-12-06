@@ -25,6 +25,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -189,15 +190,16 @@ export function redactSecrets(input) {
       "[REDACTED_PRIVATE_KEY]",
     )
     .replace(
-      /\b(Authorization\s*[:=]\s*(?:Bearer|Basic)\s+)[^\s"'`]+/gi,
+      /\b(Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic)\s+)[^\s"'`]+/gi,
       "$1[REDACTED]",
     )
+    .replace(/(https?:\/\/[^:@/\s]+:)([^@/\s]+)(@)/gi, "$1[REDACTED]$3")
     .replace(
       /\b(sk-ant-[A-Za-z0-9_-]{10,}|sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}|pk-lf-[A-Za-z0-9_-]{8,}|sk-lf-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|nsec1[023456789acdefghjklmnpqrstuvwxyz]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})/g,
       "[REDACTED_KEY]",
     )
     .replace(
-      /\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s\n]+)/g,
+      /\b([A-Za-z0-9_]*(?:secret|token|password|passwd|api_key|access_key|private_key)[A-Za-z0-9_]*["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s\n,&}]+)/gi,
       "$1[REDACTED]",
     );
 }
@@ -351,8 +353,10 @@ export function discoverTraceFiles({
 export function discoverEventRuntime({ homeDir = os.homedir() } = {}) {
   const eventsDir = path.join(homeDir, ".factory", "events");
   const dbFile = path.join(eventsDir, "runtime.db");
+  const walFile = path.join(eventsDir, "runtime.db-wal");
   const artifactsDir = path.join(eventsDir, "artifacts");
   const dbStat = existsSync(dbFile) ? statSync(dbFile) : null;
+  const walStat = existsSync(walFile) ? statSync(walFile) : null;
   const artifacts = [];
   if (existsSync(artifactsDir)) {
     for (const name of readdirSync(artifactsDir)) {
@@ -372,6 +376,8 @@ export function discoverEventRuntime({ homeDir = os.homedir() } = {}) {
     dbFile: dbStat?.isFile() ? dbFile : null,
     dbMtimeMs: dbStat?.mtimeMs ?? 0,
     dbSize: dbStat?.size ?? 0,
+    walMtimeMs: walStat?.isFile() ? walStat.mtimeMs : 0,
+    walSize: walStat?.isFile() ? walStat.size : 0,
     artifacts,
   };
 }
@@ -643,8 +649,10 @@ export function summarizeTranscript(item, text) {
     stage: parsed.stage,
     sessionId:
       sessionId ||
-      path.basename(item.relPath, ".jsonl") ||
-      deterministicUuid(item.relPath),
+      (item.source === "agy-brain"
+        ? item.relPath.split("/")[0] || deterministicUuid(item.relPath)
+        : path.basename(item.relPath, ".jsonl") ||
+          deterministicUuid(item.relPath)),
     model: model || "unknown",
     startIso,
     endIso,
@@ -803,10 +811,22 @@ export async function pushToLangfuse(
         if (res.ok || res.status === 207) {
           if (res.status === 207) {
             const parsed = await res.json().catch(() => null);
-            if (Array.isArray(parsed?.errors) && parsed.errors.length > 0) {
-              throw new Error(
+            if (!parsed || !Array.isArray(parsed.errors)) {
+              throw new Error("Langfuse ingestion 207 returned invalid JSON");
+            }
+            if (parsed.errors.length > 0) {
+              const nonRetryable = parsed.errors.some(
+                (e) =>
+                  typeof e?.status === "number" &&
+                  e.status >= 400 &&
+                  e.status < 500 &&
+                  e.status !== 429,
+              );
+              lastErr = new Error(
                 `Langfuse ingestion partial error: ${JSON.stringify(parsed.errors[0])}`,
               );
+              if (nonRetryable) break;
+              throw lastErr;
             }
           }
           pushed += batch.length;
@@ -861,7 +881,7 @@ export async function pruneLocalFiles(
     if (item.extra) continue;
     if (item.mtimeMs >= cutoffMs) continue;
     const entry = stateFiles[item.absPath];
-    if (!entry?.r2Key) {
+    if (!entry?.r2Key || (entry.sha256 && entry.r2Sha256 !== entry.sha256)) {
       skippedUnverified++;
       continue;
     }
@@ -1005,11 +1025,15 @@ export async function runTraceSync({
       prev.size === item.size;
 
     const needsR2Check =
-      !langfuseOnly && s3Client && (!unchangedMeta || !prev?.r2Key);
+      !langfuseOnly &&
+      s3Client &&
+      (!unchangedMeta || !prev?.r2Key || prev?.r2Sha256 !== prev?.sha256);
     const needsLangfuseCheck =
       !r2Only &&
       config.langfuse.url &&
-      (!unchangedMeta || !prev?.langfuseSha256);
+      (!unchangedMeta ||
+        !prev?.langfuseSha256 ||
+        prev?.langfuseSha256 !== prev?.sha256);
 
     if (!needsR2Check && !needsLangfuseCheck) {
       if (prev?.bytesCompressed) {
@@ -1030,13 +1054,11 @@ export async function runTraceSync({
 
     const sha256 = createHash("sha256").update(rawBytes).digest("hex");
     let r2Key = prev?.r2Key || null;
+    let r2Sha256 = prev?.r2Sha256 || null;
+    let r2UploadedAt = prev?.r2UploadedAt || null;
     let bytesCompressed = prev?.bytesCompressed || 0;
 
-    if (
-      !langfuseOnly &&
-      s3Client &&
-      (force || prev?.sha256 !== sha256 || !r2Key)
-    ) {
+    if (!langfuseOnly && s3Client && (force || r2Sha256 !== sha256 || !r2Key)) {
       const targetKey = formatRawR2Key({
         host: config.host,
         user: item.userId || config.user,
@@ -1045,11 +1067,13 @@ export async function runTraceSync({
         relPath: item.relPath,
       });
       const gz = Bun.gzipSync(rawBytes);
-      bytesCompressed = gz.byteLength;
       if (!dryRun) {
         try {
           await s3Client.write(targetKey, gz, { type: "application/gzip" });
           r2Key = targetKey;
+          r2Sha256 = sha256;
+          r2UploadedAt = new Date(nowMs).toISOString();
+          bytesCompressed = gz.byteLength;
           rawUploaded++;
           bumpHarness(item.harness, { rawUploaded: 1, bytesCompressed });
         } catch (err) {
@@ -1059,6 +1083,9 @@ export async function runTraceSync({
         }
       } else {
         r2Key = targetKey;
+        r2Sha256 = sha256;
+        r2UploadedAt = new Date(nowMs).toISOString();
+        bytesCompressed = gz.byteLength;
         rawUploaded++;
         bumpHarness(item.harness, { rawUploaded: 1, bytesCompressed });
       }
@@ -1066,11 +1093,11 @@ export async function runTraceSync({
       bumpHarness(item.harness, { bytesCompressed });
     }
 
-    let langfuseSha256 = prev?.langfuseSha256 || null;
+    const langfuseSha256 = prev?.langfuseSha256 || null;
     if (
       !r2Only &&
       config.langfuse.url &&
-      (force || prev?.langfuseSha256 !== sha256)
+      (force || langfuseSha256 !== sha256)
     ) {
       try {
         const text = rawBytes.toString("utf8");
@@ -1102,9 +1129,11 @@ export async function runTraceSync({
       size: item.size,
       sha256,
       r2Key,
+      r2Sha256,
       bytesCompressed,
-      r2UploadedAt: r2Key ? new Date(nowMs).toISOString() : prev?.r2UploadedAt,
+      r2UploadedAt,
       langfuseSha256,
+      langfusePushedAt: prev?.langfusePushedAt || null,
     };
   }
 
@@ -1152,12 +1181,11 @@ export async function runTraceSync({
       (force ||
         !state.runtimeDb ||
         state.runtimeDb.mtimeMs !== rt.dbMtimeMs ||
-        state.runtimeDb.size !== rt.dbSize)
+        state.runtimeDb.size !== rt.dbSize ||
+        (state.runtimeDb.walMtimeMs ?? 0) !== rt.walMtimeMs ||
+        (state.runtimeDb.walSize ?? 0) !== rt.walSize)
     ) {
-      const tmpDir = path.join(
-        os.tmpdir(),
-        `factory-trace-sync-${process.pid}`,
-      );
+      const tmpDir = mkdtempSync(path.join(os.tmpdir(), "factory-trace-sync-"));
       const tmpDb = path.join(tmpDir, "runtime.db");
       try {
         if (!dryRun) {
@@ -1169,10 +1197,13 @@ export async function runTraceSync({
           state.runtimeDb = {
             mtimeMs: rt.dbMtimeMs,
             size: rt.dbSize,
+            walMtimeMs: rt.walMtimeMs,
+            walSize: rt.walSize,
             r2Key: dbKey,
             bytesCompressed: dbGz.byteLength,
             uploadedAt: new Date(nowMs).toISOString(),
           };
+          rawUploaded++;
           bumpHarness("event-runtime", {
             files: 1,
             bytesRaw: rt.dbSize,
@@ -1296,6 +1327,7 @@ export function installSchedule({
       label,
       extraArgs,
       scheduleXml,
+      runAtLoad = true,
     ) => `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1309,7 +1341,7 @@ export function installSchedule({
   </array>
   ${scheduleXml}
   <key>RunAtLoad</key>
-  <true/>
+  <${runAtLoad ? "true" : "false"}/>
   <key>StandardOutPath</key>
   <string>${path.join(logDir, `${label}.log`)}</string>
   <key>StandardErrorPath</key>
@@ -1321,11 +1353,13 @@ export function installSchedule({
       syncLabel,
       [],
       `<key>StartInterval</key>\n  <integer>1800</integer>`,
+      true,
     );
     const prunePlist = makePlist(
       pruneLabel,
       ["--prune-local"],
       `<key>StartCalendarInterval</key>\n  <dict>\n    <key>Hour</key>\n    <integer>3</integer>\n    <key>Minute</key>\n    <integer>15</integer>\n  </dict>`,
+      false,
     );
 
     if (!dryRun) {
@@ -1455,7 +1489,11 @@ export async function main(argv = process.argv.slice(2)) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--retention-days") {
-      retentionDaysOverride = Number(argv[++i]);
+      const rawVal = argv[++i];
+      if (rawVal === undefined || rawVal.trim() === "") {
+        throw new Error("--retention-days requires a non-negative number");
+      }
+      retentionDaysOverride = Number(rawVal);
       if (
         !Number.isFinite(retentionDaysOverride) ||
         retentionDaysOverride < 0

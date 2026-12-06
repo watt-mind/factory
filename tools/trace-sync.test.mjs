@@ -56,9 +56,11 @@ describe("redactSecrets", () => {
       "Authorization=Basic dXNlcjpwYXNz",
       `LANGFUSE_SECRET_KEY=${fakeLf}`,
       `GITHUB_TOKEN=${fakeGh}`,
-      `standalone token: ${fakeGhStandalone}`,
+      `standalone: ${fakeGhStandalone}`,
       `${pemStart}\nMIIBOgIBAAJBA...\n${pemEnd}`,
       "DB_PASSWORD='my-db-password'",
+      '{"Authorization": "Bearer jsonbearertoken99", "api_key": "jsonapikeyval99"}',
+      "https://alice:urlpass99@example.com/path",
     ].join("\n");
 
     const clean = redactSecrets(raw);
@@ -70,6 +72,9 @@ describe("redactSecrets", () => {
     expect(clean).not.toContain(fakeGhStandalone);
     expect(clean).not.toContain("MIIBOgIBAAJBA");
     expect(clean).not.toContain("my-db-password");
+    expect(clean).not.toContain("jsonbearertoken99");
+    expect(clean).not.toContain("jsonapikeyval99");
+    expect(clean).not.toContain("urlpass99");
     expect(clean).toContain("[REDACTED_PRIVATE_KEY]");
     expect(clean).toContain("[REDACTED_KEY]");
     expect(clean).toContain("[REDACTED]");
@@ -439,6 +444,8 @@ describe("runTraceSync, idempotency, and safe pruning", () => {
       expect(readFileSync(mac.units[0], "utf8")).toContain(
         "/opt/homebrew/bin/bun",
       );
+      expect(readFileSync(mac.units[0], "utf8")).toContain("<true/>");
+      expect(readFileSync(mac.units[1], "utf8")).toContain("<false/>");
 
       const linux = installSchedule({
         homeDir: home,
@@ -451,6 +458,107 @@ describe("runTraceSync, idempotency, and safe pruning", () => {
       expect(readFileSync(linux.units[1], "utf8")).toContain(
         "OnUnitActiveSec=30m",
       );
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("uses conversation UUID for agy-brain sessionId and retries R2 after failed update", async () => {
+    const home = makeTempHome();
+    try {
+      const brainFile = path.join(
+        home,
+        ".gemini",
+        "antigravity",
+        "brain",
+        "conv-uuid-1234",
+        ".system_generated",
+        "logs",
+        "transcript.jsonl",
+      );
+      mkdirSync(path.dirname(brainFile), { recursive: true });
+      writeFileSync(
+        brainFile,
+        JSON.stringify({
+          type: "USER_INPUT",
+          content: "hello",
+          created_at: "2026-12-06T10:00:00Z",
+        }) + "\n",
+      );
+      const summary = summarizeTranscript(
+        {
+          absPath: brainFile,
+          relPath: "conv-uuid-1234/.system_generated/logs/transcript.jsonl",
+          mtimeMs: Date.now(),
+          size: 50,
+          source: "agy-brain",
+          harness: "agy-brain",
+          project: "employees",
+        },
+        readFileSync(brainFile, "utf8"),
+      );
+      expect(summary.sessionId).toBe("conv-uuid-1234");
+
+      let failWrites = false;
+      const baseS3 = makeFakeS3();
+      const s3 = {
+        async write(key, data) {
+          if (failWrites && key.startsWith("raw/")) {
+            throw new Error("simulated r2 outage");
+          }
+          return baseS3.write(key, data);
+        },
+        async exists(key) {
+          return baseS3.exists(key);
+        },
+      };
+      const cfg = loadTraceSyncConfig({
+        env: {
+          TRACE_SYNC_HOST: "testhost",
+          TRACE_SYNC_USER: "hdkiller",
+          TRACE_SYNC_R2_BUCKET: "wm-session-traces",
+          TRACE_SYNC_R2_ENDPOINT: "https://r2.test",
+          TRACE_SYNC_R2_ACCESS_KEY_ID: "ak",
+          TRACE_SYNC_R2_SECRET_ACCESS_KEY: "sk",
+        },
+        homeDir: home,
+        configPath: path.join(home, "missing.env"),
+      });
+
+      const first = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        s3Client: s3,
+      });
+      expect(first.ok).toBe(true);
+      expect(first.rawUploaded).toBe(1);
+
+      // Modify file and fail R2 write -> next healthy run must retry R2 upload
+      failWrites = true;
+      writeFileSync(
+        brainFile,
+        JSON.stringify({
+          type: "USER_INPUT",
+          content: "hello v2",
+          created_at: "2026-12-06T10:05:00Z",
+        }) + "\n",
+      );
+      const failed = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        s3Client: s3,
+      });
+      expect(failed.ok).toBe(false);
+      expect(failed.rawUploaded).toBe(0);
+
+      failWrites = false;
+      const recovered = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        s3Client: s3,
+      });
+      expect(recovered.ok).toBe(true);
+      expect(recovered.rawUploaded).toBe(1);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
