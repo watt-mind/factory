@@ -564,3 +564,214 @@ describe("runTraceSync, idempotency, and safe pruning", () => {
     }
   });
 });
+
+describe("concurrency, chunked flushing, R2 retry, and PID lockfile", () => {
+  test("live PID lockfile causes runTraceSync to skip safely with zero S3/Langfuse calls", async () => {
+    const home = makeTempHome();
+    try {
+      const cfg = loadTraceSyncConfig({
+        env: {
+          TRACE_SYNC_HOST: "testhost",
+          TRACE_SYNC_USER: "hdkiller",
+          TRACE_SYNC_R2_BUCKET: "wm-session-traces",
+          TRACE_SYNC_R2_ENDPOINT: "https://r2.test",
+          TRACE_SYNC_R2_ACCESS_KEY_ID: "ak",
+          TRACE_SYNC_R2_SECRET_ACCESS_KEY: "sk",
+        },
+        homeDir: home,
+        configPath: path.join(home, "missing.env"),
+      });
+      mkdirSync(path.dirname(cfg.statePath), { recursive: true });
+      writeFileSync(
+        `${cfg.statePath}.lock`,
+        JSON.stringify({
+          pid: process.pid,
+          startedAt: new Date().toISOString(),
+        }),
+      );
+      let s3Writes = 0;
+      const s3 = {
+        async write() {
+          s3Writes++;
+        },
+        async exists() {
+          return false;
+        },
+      };
+      const res = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        s3Client: s3,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.skippedLocked).toBe(true);
+      expect(res.holderPid).toBe(process.pid);
+      expect(s3Writes).toBe(0);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("stale dead-PID lockfile is reclaimed and cleaned up on completion", async () => {
+    const home = makeTempHome();
+    try {
+      const claudeDir = path.join(home, ".claude", "projects", "proj");
+      mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        path.join(claudeDir, "s1.jsonl"),
+        `${JSON.stringify({ type: "user", message: { content: "hi" } })}\n`,
+      );
+      const cfg = loadTraceSyncConfig({
+        env: {
+          TRACE_SYNC_HOST: "testhost",
+          TRACE_SYNC_USER: "hdkiller",
+          TRACE_SYNC_R2_BUCKET: "wm-session-traces",
+          TRACE_SYNC_R2_ENDPOINT: "https://r2.test",
+          TRACE_SYNC_R2_ACCESS_KEY_ID: "ak",
+          TRACE_SYNC_R2_SECRET_ACCESS_KEY: "sk",
+        },
+        homeDir: home,
+        configPath: path.join(home, "missing.env"),
+      });
+      mkdirSync(path.dirname(cfg.statePath), { recursive: true });
+      writeFileSync(
+        `${cfg.statePath}.lock`,
+        JSON.stringify({
+          pid: 99999999,
+          startedAt: "2020-01-01T00:00:00.000Z",
+        }),
+      );
+      const s3 = makeFakeS3();
+      const res = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        s3Client: s3,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.skippedLocked).toBeFalsy();
+      expect(res.rawUploaded).toBe(1);
+      expect(existsSync(`${cfg.statePath}.lock`)).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("chunked execution writes incremental state checkpoints and flushes Langfuse per chunk", async () => {
+    const home = makeTempHome();
+    try {
+      const claudeDir = path.join(home, ".claude", "projects", "proj");
+      mkdirSync(claudeDir, { recursive: true });
+      for (let i = 0; i < 5; i++) {
+        writeFileSync(
+          path.join(claudeDir, `s${i}.jsonl`),
+          `${JSON.stringify({
+            type: "user",
+            timestamp: `2026-12-06T10:0${i}:00Z`,
+            message: { content: `msg ${i}` },
+          })}\n`,
+        );
+      }
+      const cfg = loadTraceSyncConfig({
+        env: {
+          TRACE_SYNC_HOST: "testhost",
+          TRACE_SYNC_USER: "hdkiller",
+          TRACE_SYNC_R2_BUCKET: "wm-session-traces",
+          TRACE_SYNC_R2_ENDPOINT: "https://r2.test",
+          TRACE_SYNC_R2_ACCESS_KEY_ID: "ak",
+          TRACE_SYNC_R2_SECRET_ACCESS_KEY: "sk",
+          TRACE_SYNC_LANGFUSE_URL: "https://lf.test",
+          TRACE_SYNC_LANGFUSE_PUBLIC_KEY: "pk",
+          TRACE_SYNC_LANGFUSE_SECRET_KEY: "sk",
+          TRACE_SYNC_CONCURRENCY: "2",
+          TRACE_SYNC_CHUNK_SIZE: "2",
+        },
+        homeDir: home,
+        configPath: path.join(home, "missing.env"),
+      });
+      expect(cfg.concurrency).toBe(2);
+      expect(cfg.chunkSize).toBe(2);
+
+      const s3 = makeFakeS3();
+      const checkpointCounts = [];
+      let lfCalls = 0;
+      const fetchFn = async () => {
+        lfCalls++;
+        if (existsSync(cfg.statePath)) {
+          const st = JSON.parse(readFileSync(cfg.statePath, "utf8"));
+          checkpointCounts.push(Object.keys(st.files || {}).length);
+        } else {
+          checkpointCounts.push(0);
+        }
+        return new Response(JSON.stringify({ successes: [], errors: [] }), {
+          status: 207,
+        });
+      };
+
+      const res = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        s3Client: s3,
+        fetchFn,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.rawUploaded).toBe(5);
+      expect(res.langfusePushed).toBe(5);
+      expect(lfCalls).toBe(3); // chunks of 2 + 2 + 1
+      expect(checkpointCounts[0]).toBe(0);
+      expect(checkpointCounts[1]).toBeGreaterThanOrEqual(2);
+      expect(checkpointCounts[2]).toBeGreaterThanOrEqual(4);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("transient s3Client.write failure retries and succeeds with 0 errors", async () => {
+    const home = makeTempHome();
+    try {
+      const claudeDir = path.join(home, ".claude", "projects", "proj");
+      mkdirSync(claudeDir, { recursive: true });
+      writeFileSync(
+        path.join(claudeDir, "retry.jsonl"),
+        `${JSON.stringify({ type: "user", message: { content: "retry" } })}\n`,
+      );
+      const cfg = loadTraceSyncConfig({
+        env: {
+          TRACE_SYNC_HOST: "testhost",
+          TRACE_SYNC_USER: "hdkiller",
+          TRACE_SYNC_R2_BUCKET: "wm-session-traces",
+          TRACE_SYNC_R2_ENDPOINT: "https://r2.test",
+          TRACE_SYNC_R2_ACCESS_KEY_ID: "ak",
+          TRACE_SYNC_R2_SECRET_ACCESS_KEY: "sk",
+        },
+        homeDir: home,
+        configPath: path.join(home, "missing.env"),
+      });
+      const baseS3 = makeFakeS3();
+      let rawAttempts = 0;
+      const s3 = {
+        async write(key, data) {
+          if (key.startsWith("raw/")) {
+            rawAttempts++;
+            if (rawAttempts === 1) throw new Error("transient network glitch");
+          }
+          return baseS3.write(key, data);
+        },
+        async exists(key) {
+          return baseS3.exists(key);
+        },
+      };
+
+      const res = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        s3Client: s3,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.errors).toBe(0);
+      expect(res.rawUploaded).toBe(1);
+      expect(rawAttempts).toBe(2);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
