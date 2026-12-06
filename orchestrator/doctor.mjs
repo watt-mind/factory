@@ -64,6 +64,310 @@ export const BASE_BRANCH_CI_AGGREGATE_TIMEOUT_MS = 60_000;
 export const BASE_BRANCH_CI_RUN_LIMIT = 20;
 export const ZSH_SHELL_OPTIONS_FIX =
   'Add "setopt NO_NOMATCH NO_EQUALS" to ~/.zshenv';
+export const TRACE_SYNC_FRESHNESS_MS = 24 * 60 * 60 * 1000;
+export const REQUIRED_TRACE_SYNC_KEYS = [
+  "TRACE_SYNC_R2_BUCKET",
+  "TRACE_SYNC_R2_ENDPOINT",
+  "TRACE_SYNC_R2_ACCESS_KEY_ID",
+  "TRACE_SYNC_R2_SECRET_ACCESS_KEY",
+  "TRACE_SYNC_LANGFUSE_URL",
+  "TRACE_SYNC_LANGFUSE_PUBLIC_KEY",
+  "TRACE_SYNC_LANGFUSE_SECRET_KEY",
+];
+
+function parseTraceSyncEnvFile(text) {
+  const out = {};
+  for (const rawLine of String(text || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+function hasGuardHookCommand(groups, expectedSubstring) {
+  if (!Array.isArray(groups)) return false;
+  return groups.some(
+    (g) =>
+      Array.isArray(g?.hooks) &&
+      g.hooks.some(
+        (h) =>
+          typeof h?.command === "string" &&
+          h.command.includes(expectedSubstring),
+      ),
+  );
+}
+
+/**
+ * Audit installed agent harnesses against Watt Mind's operational baseline:
+ *   1. `factory guard-hook` installed in Claude, Antigravity, and Codex configs
+ *   2. `~/.config/factory/trace-sync.env` present, mode 0600, with R2 + Langfuse keys
+ *   3. Periodic `trace-sync` schedule unit installed & active
+ *   4. `~/.factory/state/trace-sync-state.json` fresh (<24h) and error-free
+ */
+export function harnessBaselineDiagnostics({
+  homeDir = homedir(),
+  platform = process.platform,
+  now = Date.now,
+  run = null,
+  installedHarnesses = null,
+  scheduleActive = null,
+  strict = true,
+} = {}) {
+  const nowMs = typeof now === "function" ? now() : now;
+  const diagnostics = [];
+  const hasBinary = (name) => {
+    if (installedHarnesses instanceof Set) return installedHarnesses.has(name);
+    if (Array.isArray(installedHarnesses))
+      return installedHarnesses.includes(name);
+    if (typeof run !== "function") return false;
+    return commandResult(run(`command -v ${name}`)).status === 0;
+  };
+
+  const checkGuardHook = (harness, installed, filePath, inspectJson, fix) => {
+    if (!installed) {
+      diagnostics.push({
+        ok: "info",
+        label: `harness guard-hook: ${harness}`,
+        detail: "skipped — harness not installed",
+        fix: null,
+      });
+      return;
+    }
+    if (!existsSync(filePath)) {
+      diagnostics.push({
+        ok: false,
+        label: `harness guard-hook: ${harness}`,
+        detail: `missing ${filePath}`,
+        fix,
+      });
+      return;
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+      const ok = inspectJson(parsed);
+      diagnostics.push({
+        ok,
+        label: `harness guard-hook: ${harness}`,
+        detail: ok
+          ? `${filePath} configured`
+          : `guard-hook entry missing in ${filePath}`,
+        fix: ok ? null : fix,
+      });
+    } catch (err) {
+      diagnostics.push({
+        ok: false,
+        label: `harness guard-hook: ${harness}`,
+        detail: `invalid JSON in ${filePath}: ${err.message}`,
+        fix,
+      });
+    }
+  };
+
+  checkGuardHook(
+    "claude",
+    hasBinary("claude"),
+    path.join(homeDir, ".claude", "settings.json"),
+    (d) => hasGuardHookCommand(d?.hooks?.PreToolUse, "factory guard-hook"),
+    "factory guard-hook --install --harness claude",
+  );
+  checkGuardHook(
+    "antigravity",
+    hasBinary("agy") || hasBinary("gemini"),
+    path.join(homeDir, ".gemini", "config", "hooks.json"),
+    (d) =>
+      hasGuardHookCommand(
+        d?.["factory-guard"]?.PreToolUse,
+        "factory guard-hook --harness antigravity",
+      ),
+    "factory guard-hook --install --harness antigravity",
+  );
+  checkGuardHook(
+    "codex",
+    hasBinary("codex"),
+    path.join(homeDir, ".codex", "hooks.json"),
+    (d) =>
+      hasGuardHookCommand(
+        d?.hooks?.PreToolUse,
+        "factory guard-hook --harness codex",
+      ),
+    "factory guard-hook --install --harness codex",
+  );
+
+  // trace-sync config + permissions + required keys
+  const configPath = path.join(homeDir, ".config", "factory", "trace-sync.env");
+  const traceSyncConfigured = existsSync(configPath);
+  if (!traceSyncConfigured) {
+    diagnostics.push({
+      ok: strict ? false : "warn",
+      label: "trace-sync config",
+      detail: `missing ${configPath}`,
+      fix: "create ~/.config/factory/trace-sync.env (chmod 600) with R2 and Langfuse keys",
+    });
+  } else {
+    try {
+      const lst = lstatSync(configPath);
+      if (!lst.isFile()) {
+        diagnostics.push({
+          ok: false,
+          label: "trace-sync config permissions",
+          detail: `${configPath} is not a regular file`,
+          fix: `replace ${configPath} with a regular 0600 env file`,
+        });
+      } else {
+        if (platform !== "win32") {
+          const mode = lst.mode & 0o777;
+          const permOk = (mode & 0o400) !== 0 && (mode & 0o077) === 0;
+          diagnostics.push({
+            ok: permOk,
+            label: "trace-sync config permissions",
+            detail: `${configPath} mode ${mode.toString(8).padStart(4, "0")}`,
+            fix: permOk ? null : `chmod 600 ${configPath}`,
+          });
+        }
+        const parsedEnv = parseTraceSyncEnvFile(
+          readFileSync(configPath, "utf8"),
+        );
+        const missingKeys = REQUIRED_TRACE_SYNC_KEYS.filter(
+          (k) => !String(parsedEnv[k] ?? "").trim(),
+        );
+        diagnostics.push({
+          ok: missingKeys.length === 0,
+          label: "trace-sync required keys",
+          detail:
+            missingKeys.length === 0
+              ? "all R2 and Langfuse keys configured"
+              : `missing: ${missingKeys.join(", ")}`,
+          fix:
+            missingKeys.length === 0
+              ? null
+              : `populate ${missingKeys.join(", ")} in ${configPath}`,
+        });
+      }
+    } catch (err) {
+      diagnostics.push({
+        ok: false,
+        label: "trace-sync config permissions",
+        detail: `unreadable ${configPath}: ${err.message}`,
+        fix: `chmod 600 ${configPath}`,
+      });
+    }
+  }
+
+  // Periodic schedule
+  const unitPath =
+    platform === "darwin"
+      ? path.join(
+          homeDir,
+          "Library",
+          "LaunchAgents",
+          "com.wattmind.factory-trace-sync.plist",
+        )
+      : path.join(
+          homeDir,
+          ".config",
+          "systemd",
+          "user",
+          "factory-trace-sync.timer",
+        );
+  if (traceSyncConfigured || strict) {
+    if (!existsSync(unitPath)) {
+      diagnostics.push({
+        ok: false,
+        label: "trace-sync schedule",
+        detail: `missing ${unitPath}`,
+        fix: "factory trace-sync --install-schedule",
+      });
+    } else {
+      let active = false;
+      if (typeof scheduleActive === "boolean") {
+        active = scheduleActive;
+      } else if (typeof run === "function") {
+        const cmd =
+          platform === "darwin"
+            ? "launchctl list com.wattmind.factory-trace-sync >/dev/null 2>&1"
+            : "systemctl --user is-enabled factory-trace-sync.timer >/dev/null 2>&1 && systemctl --user is-active factory-trace-sync.timer >/dev/null 2>&1";
+        active = commandResult(run(cmd)).status === 0;
+      }
+      diagnostics.push({
+        ok: active,
+        label: "trace-sync schedule",
+        detail: active
+          ? `${unitPath} loaded`
+          : typeof run !== "function" && typeof scheduleActive !== "boolean"
+            ? `${unitPath} exists (scheduler state not probed)`
+            : `${unitPath} exists but timer is not active/enabled`,
+        fix: active ? null : "factory trace-sync --install-schedule",
+      });
+    }
+
+    // State freshness + zero errors
+    const statePath = path.join(
+      homeDir,
+      ".factory",
+      "state",
+      "trace-sync-state.json",
+    );
+    if (!existsSync(statePath)) {
+      diagnostics.push({
+        ok: false,
+        label: "trace-sync freshness",
+        detail: `missing ${statePath}`,
+        fix: "factory trace-sync",
+      });
+    } else {
+      try {
+        const state = JSON.parse(readFileSync(statePath, "utf8"));
+        const last = state?.lastRun;
+        const lastMs = last?.at ? Date.parse(last.at) : NaN;
+        if (!last || !Number.isFinite(lastMs)) {
+          diagnostics.push({
+            ok: false,
+            label: "trace-sync freshness",
+            detail: "no completed run recorded in state file",
+            fix: "factory trace-sync",
+          });
+        } else {
+          const ageMs = Math.max(0, nowMs - lastMs);
+          const ageHours = (ageMs / 3_600_000).toFixed(1);
+          const fresh = ageMs <= TRACE_SYNC_FRESHNESS_MS;
+          const errCount = Number(last.errors ?? 0);
+          const clean = last.ok === true && errCount === 0;
+          diagnostics.push({
+            ok: fresh && clean,
+            label: "trace-sync freshness",
+            detail: `${ageHours}h ago · files=${last.filesDiscovered ?? 0} · errors=${errCount}`,
+            fix:
+              fresh && clean
+                ? null
+                : errCount > 0
+                  ? "factory trace-sync (check errorSamples)"
+                  : "factory trace-sync",
+          });
+        }
+      } catch (err) {
+        diagnostics.push({
+          ok: false,
+          label: "trace-sync freshness",
+          detail: `unreadable state file: ${err.message}`,
+          fix: "factory trace-sync",
+        });
+      }
+    }
+  }
+
+  return diagnostics;
+}
 
 /**
  * Inspect ~/.zshenv for NO_NOMATCH and NO_EQUALS so agent shell commands don't
@@ -1143,26 +1447,7 @@ export function stackDaemonDiagnostics({
 
 if (import.meta.main) {
   const ROOT = factoryRoot();
-  installLinearBudgetCapture();
   const argv = process.argv.slice(2);
-  const val = (f) => {
-    const i = argv.indexOf(f);
-    return i === -1 ? null : argv[i + 1];
-  };
-  const only = (val("--repo") || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const expand = (p) => String(p ?? "").replace(/^~/, homedir());
-  const cfg = Bun.YAML.parse(
-    readFileSync(path.join(ROOT, "config/repos.yaml"), "utf8"),
-  );
-  const repos = (cfg.repos ?? []).filter(
-    (r) => !only.length || only.includes(r.name),
-  );
-
-  // Commits behind origin/<base> before the main checkout is worth flagging.
-  const BEHIND_WARN = 10;
   const c = {
     dim: (s) => `\x1b[2m${s}\x1b[0m`,
     bold: (s) => `\x1b[1m${s}\x1b[0m`,
@@ -1189,6 +1474,45 @@ if (import.meta.main) {
   };
   const sh = (cmd, cwd) =>
     spawnSync("/bin/bash", ["-lc", cmd], { cwd, encoding: "utf8" });
+
+  if (argv.includes("--harnesses")) {
+    console.log(c.bold("\nharnesses"));
+    for (const diagnostic of harnessBaselineDiagnostics({
+      run: sh,
+      strict: true,
+    })) {
+      check(diagnostic.ok, diagnostic.label, diagnostic.detail, diagnostic.fix);
+    }
+    console.log();
+    if (failures) {
+      console.log(
+        c.red(`${failures} problem(s) — harness baseline incomplete.\n`),
+      );
+      process.exit(1);
+    }
+    console.log(c.green("ready.\n"));
+    process.exit(0);
+  }
+
+  installLinearBudgetCapture();
+  const val = (f) => {
+    const i = argv.indexOf(f);
+    return i === -1 ? null : argv[i + 1];
+  };
+  const only = (val("--repo") || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const expand = (p) => String(p ?? "").replace(/^~/, homedir());
+  const cfg = Bun.YAML.parse(
+    readFileSync(path.join(ROOT, "config/repos.yaml"), "utf8"),
+  );
+  const repos = (cfg.repos ?? []).filter(
+    (r) => !only.length || only.includes(r.name),
+  );
+
+  // Commits behind origin/<base> before the main checkout is worth flagging.
+  const BEHIND_WARN = 10;
 
   // ------------------------------------------------------------------ machine ---
   console.log(c.bold("\nmachine"));
@@ -1259,6 +1583,13 @@ if (import.meta.main) {
 
   {
     const diagnostic = zshShellOptionsCheck();
+    check(diagnostic.ok, diagnostic.label, diagnostic.detail, diagnostic.fix);
+  }
+
+  for (const diagnostic of harnessBaselineDiagnostics({
+    run: sh,
+    strict: false,
+  })) {
     check(diagnostic.ok, diagnostic.label, diagnostic.detail, diagnostic.fix);
   }
 
