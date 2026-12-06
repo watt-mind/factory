@@ -79,6 +79,30 @@ describe("redactSecrets", () => {
     expect(clean).toContain("[REDACTED_KEY]");
     expect(clean).toContain("[REDACTED]");
   });
+
+  test("scrubs standalone Bearer, PostHog, and Google API tokens", () => {
+    const fakeBearer = ["standalone", "Token", "A".repeat(16)].join("");
+    const fakePhSecret = ["ph", "secret", "a".repeat(16)].join("_");
+    const fakePhx = ["phx", "b".repeat(16)].join("_");
+    const fakePhc = ["phc", "c".repeat(16)].join("_");
+    const fakeAiza = ["AIza", "d".repeat(24)].join("");
+    const raw = [
+      `grep 'Bearer ${fakeBearer}' /tmp/log.txt`,
+      `grep 'Bearer ${fakePhSecret}' /tmp/log.txt`,
+      `export POSTHOG=${fakePhx}`,
+      `client_key=${fakePhc}`,
+      `GOOGLE_KEY=${fakeAiza}`,
+    ].join("\n");
+
+    const clean = redactSecrets(raw);
+    expect(clean).not.toContain(fakeBearer);
+    expect(clean).not.toContain(fakePhSecret);
+    expect(clean).not.toContain(fakePhx);
+    expect(clean).not.toContain(fakePhc);
+    expect(clean).not.toContain(fakeAiza);
+    expect(clean).toContain("Bearer [REDACTED]");
+    expect(clean).toContain("[REDACTED_KEY]");
+  });
 });
 
 describe("parseExtraSources & loadTraceSyncConfig", () => {

@@ -215,9 +215,10 @@ export function redactSecrets(input) {
       /\b(Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic)\s+)[^\s"'`]+/gi,
       "$1[REDACTED]",
     )
+    .replace(/\b(Bearer\s+)[A-Za-z0-9_.-]{16,}/g, "$1[REDACTED]")
     .replace(/(https?:\/\/[^:@/\s]+:)([^@/\s]+)(@)/gi, "$1[REDACTED]$3")
     .replace(
-      /\b(sk-ant-[A-Za-z0-9_-]{10,}|sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}|pk-lf-[A-Za-z0-9_-]{8,}|sk-lf-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|nsec1[023456789acdefghjklmnpqrstuvwxyz]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})/g,
+      /\b(sk-ant-[A-Za-z0-9_-]{10,}|sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}|pk-lf-[A-Za-z0-9_-]{8,}|sk-lf-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|ph_secret_[A-Za-z0-9_-]{12,}|ph[cx]_[A-Za-z0-9_-]{12,}|nsec1[023456789acdefghjklmnpqrstuvwxyz]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})/g,
       "[REDACTED_KEY]",
     )
     .replace(
