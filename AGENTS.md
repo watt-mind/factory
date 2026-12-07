@@ -24,13 +24,13 @@ Non-negotiable for every agent in this repo, in any harness. Full protocol: `$FA
 
 **Organizational memory complements Git and the tracker — never replaces them.** When an organizational/project memory MCP server is attached, `recall` prior decisions before non-obvious choices, and `retain` only durable cross-session decisions/rules (never code snippets, file paths, DB schemas, raw secrets, or personal data). Live Git remains ground truth and never yields to memories.
 
-**An ad-hoc request gets a ticket too — file it, don't wait to be asked.** **The trip wire is your first file edit:** before it, find or create the issue and state it in one line (`"Tracking as OPS-91"`). Skip only for questions, read-only lookups with no finding, inconsequential edits, or when the human says `"no ticket"`. If already-done work turns out untracked, file it retroactively at its real state (`Done` if merged and green, never queued as `Todo`).
+**An ad-hoc request gets a ticket too — file it, don't wait to be asked.** **The trip wire is your first file edit:** before it, find or create the issue and state it in one line (`"Tracking as OPS-91"`). Commits carry `(ISSUE-ID)` (`commit-msg` hook enforces `type(scope): summary (ISSUE-ID)`; `FACTORY_NO_TICKET=1 git commit …` is the deliberate escape hatch). Skip only for questions, read-only lookups with no finding, inconsequential edits, or when the human says `"no ticket"`. Before reporting a session finished, verify everything you changed is on a ticket; if already-done work turns out untracked, file it retroactively at its real state (`Done` if merged and green, never queued as `Todo`).
 
 **Claim before you code.** Set assignee to yourself, state `In Progress`, add `ai:in-progress`, then **re-read the ticket** — if the assignee isn't you, another agent won the race; take the next one. Pass `--agent <harness> --model <model>` to `factory ticket claim`.
 
 **One ticket, one worktree.** Never share a checkout between concurrent tickets. **If the repo ships `bin/worktree-up.sh` (or equivalent), it is mandatory** — git isolates branches, not ports or databases.
 
-**Bundling requires an explicit bundle decision.** Single-ticket work stays one ticket per worktree unless the human explicitly requests a bundle or `/factory-work` forms a cohesive batch bundle of low-risk tickets on disjoint `Owned Paths`. Bundled tickets share one worktree, one branch (lead ticket), and one PR: claim and heartbeat every ticket, keep one commit per ticket, stay in the union of `Owned Paths`, and include one `Fixes <ISSUE-ID>` line per ticket. Unassign a blocked/oversized bundle member back to `Todo` and ship the rest.
+**Bundling requires an explicit bundle decision.** Single-ticket work stays one ticket per worktree unless the human explicitly requests a bundle or `/factory-work` forms a cohesive batch bundle of low-risk tickets on disjoint `Owned Paths` when downstream CI or review capacity is the constraint. Bundled tickets share one worktree, one branch (lead ticket), and one PR: claim and heartbeat every ticket, keep one commit per ticket, stay in the union of `Owned Paths`, and include one `Fixes <ISSUE-ID>` line per ticket. Unassign a blocked/oversized bundle member back to `Todo` and ship the rest. Outside an explicit human bundle or `/factory-work` batch, noticing two tickets are related is a reason to note it, not to bundle them yourself.
 
 **Never use `git stash` or `git rebase --autostash` in worktrees** (`.git/refs/stash` is repo-global and silently corrupts concurrent worktrees). Use `git show <ref>:<path> > <path>`, `git checkout HEAD -- <path>`, `git diff > /tmp/<ISSUE-ID>.patch`, or a temporary WIP commit (`git reset HEAD~1`).
 
@@ -40,7 +40,7 @@ Non-negotiable for every agent in this repo, in any harness. Full protocol: `$FA
 
 **Heartbeat** at each phase change and at least every 20 minutes; after 45 minutes of silence the ticket is reclaimed.
 
-**Verification is a gate, not a formality.** Run the ticket's exact Verification Command (or structured `## Manual Verification`: `Setup`, `Steps`, `Pass criteria`, `Evidence` when no automated command applies; never bare `git diff --check`). Never advance state, open a PR, weaken a test, or skip a check on failing/blocked output.
+**Verification is a gate, not a formality.** Run the ticket's exact Verification Command (or structured `## Manual Verification`: `Setup`, `Steps`, `Pass criteria`, `Evidence` when no automated command applies; never bare `git diff --check`). Never advance state, open a PR, or report success on failing/blocked output, and never weaken a test or skip a check — if the test is wrong, report that finding instead of editing around it.
 
 **Gate evidence must match final edits.** Preserve real exit status (write to `verify.log` + `verify.status` instead of `| tail` pipes whose exit code is 0). Missing/unavailable verification is never a pass.
 
@@ -52,10 +52,10 @@ Non-negotiable for every agent in this repo, in any harness. Full protocol: `$FA
 
 - **Title:** `type(scope): concise summary (ISSUE-ID)` (e.g. `fix(web): new threads no longer spike CPU (CLNT-123)`).
 - **Body:** 1. **Problem / Context**, 2. **What changed**, 3. **UX Evidence** (when UI-affecting), 4. **Verification**, 5. **Footer** (`Fixes <ISSUE-ID>`, plus `run:<run-id>` via `printf 'run:%s\n' "$FACTORY_RUN_ID"` when `$FACTORY_RUN_ID` is set, or harness/model in interactive sessions).
-- **UX evidence:** Upload before/after screenshots and short `.mp4`/`.webm` videos with `factory artifact pr-media` (never commit PR media, plans, or scratch notes to git).
+- **UX evidence:** UI changes require before/after screenshots, and motion/drag-and-drop/modals require a short `.mp4`/`.webm` video. Upload PR media with `factory artifact pr-media` (never commit PR media, plans, or scratch notes to git, and never attach media to Linear).
 - **Bot review findings:** Verify every automated comment against source; fix real issues and reply with a concise reason when dismissing false positives.
 
-**Negative testing and falsifiability.** Observe new regression tests failing before applying the fix (without `git stash`; use `git show <ref>:<path> > <path>`).
+**Negative testing and falsifiability.** Observe new regression tests failing before applying the fix and verify they distinguish correct from plausible-incorrect implementations (without `git stash`; use `git show <ref>:<path> > <path>`).
 
 **Mandatory `## Handoff` comment.** Post before moving a ticket to `In Review`:
 
@@ -70,7 +70,7 @@ Non-negotiable for every agent in this repo, in any harness. Full protocol: `$FA
 - Risks: <what the reviewer should look at first, including any reversible engineering assumptions made without blocking, or "none known">
 ```
 
-**`Done` means merged and running:** PR merged, base-branch CI green, and `/factory-verify-deploy` green whenever a deploy lands (read-only/canary checks on `-prod`/apex domains; never mutate real production data).
+**`Done` means merged and running:** PR merged, base-branch CI green, and whenever a task triggers or lands a deployment (`/factory-merge` on an auto-deployed branch, `/factory-ship`, deploy workflow, or interactive/ad-hoc deploy), run `/factory-verify-deploy` without waiting to be asked — prove live commit/revision identity, zero new console/network/server errors, and exercise the changed user or API flow (read-only/canary checks on `-prod`/apex domains; never mutate real production data).
 
 **Write-read-verify `Done`:** Read back `gh pr view <PR> --json state,mergeCommit` (`state === "MERGED"`), then run `factory ticket state <ISSUE-ID> Done --pr <PR> --merge-sha "$merge_sha"`.
 
@@ -78,37 +78,37 @@ Non-negotiable for every agent in this repo, in any harness. Full protocol: `$FA
 
 Escalate to a human (`ai:escalated` on ticket + `escalated` on PR + `factory notify`): **changes to security-relevant behavior in auth/authz, payments/money, credentials/secrets, destructive DB migrations, production infra config, and `CLNT` security** (judge behavior change, not mere file adjacency; escalate when ambiguous).
 
-`master`/`main` always goes through a human. Merging into `develop` on an `hdkiller`/`watt-mind` repo is pre-authorized once CI is green **and you have read the diff**.
+`master`/`main` always goes through a human. Merging into `develop` on an `hdkiller`/`watt-mind` repo is pre-authorized once CI is genuinely green **and you have read the diff** — green CI alone is never the bar.
 
 ### Protected branches
 
-**Never delete a repo's `base` or `deploy_branch`** (`develop`, `master`, `main`). Always read back the merged PR's head ref first (`HEAD_REF="$(gh pr view <PR> --json headRefName -q .headRefName)"`) and refuse if it equals `base` or `deploy_branch`. **Never `--delete-branch` a release PR** (`develop` → `master`); merge release PRs with plain `gh pr merge <PR> --merge`. Never `--force` onto `base`/`deploy_branch`; prefer `--force-with-lease`.
+**Never delete a repo's `base` or `deploy_branch`** (`develop`, `master`, `main`). These repos have no GitHub branch protection, so this rule is the only enforcement. Always read back the merged PR's head ref first (`HEAD_REF="$(gh pr view <PR> --json headRefName -q .headRefName)"`) and refuse if it equals `base` or `deploy_branch`. **Never `--delete-branch` a release PR** (`develop` → `master`); merge release PRs with plain `gh pr merge <PR> --merge`. Never `--force` onto `base`/`deploy_branch`; prefer `--force-with-lease`.
 
 ### Stop and ask
 
-Reserve `Blocked` + `ai:blocked` + `factory notify` strictly for: (1) genuine unrecorded user-visible product-intent forks, (2) missing credentials/secrets/external access, (3) inseparable `Owned Paths` gaps, or (4) out-of-scope security entanglement / missing human authorisation in autonomous `dispatch@` gates. In-scope changes touching `Never auto-merge` / `escalate_paths` open an escalated PR (`ai:escalated` + `escalated` + `factory notify "ESCALATED ..."`) instead of parking in `Blocked`. Never leave a stalled ticket in `In Progress`.
+Reserve `Blocked` + `ai:blocked` + `factory notify` strictly for: (1) genuine unrecorded user-visible product-intent forks, (2) missing credentials/secrets/external access, (3) inseparable `Owned Paths` gaps, or (4) out-of-scope security entanglement / missing human authorisation in autonomous `dispatch@` gates. In-scope changes touching `Never auto-merge` / `escalate_paths` open an escalated PR (`ai:escalated` + `escalated` + `factory notify "ESCALATED ..."`) instead of parking in `Blocked`. When one of the four `Blocked` conditions applies, move to `Blocked` + `ai:blocked`, state specifically what you need in one answerable question, and notify. Never leave a stalled ticket in `In Progress`.
 
 **Never block on derivable engineering decisions** — derive module shape, naming, data structures, error handling, test fixes, and cleanup from `origin/<base>`, sibling tests, git history, `docs/product-decisions.md`, `docs/`, and tracker overviews. If no concrete human question exists, unclaim back to `Todo` with a diagnostic comment.
 
-**"Notify" means:**
+**"Notify" means:** a ticket comment, a `Blocked` state change, or a report line does not reach the human in real time — use:
 
 ```bash
 factory notify "<EVENT> <TICKET/PR>: <one answerable sentence>"
 ```
 
-Prefix is one of `BLOCKED`, `ESCALATED`, `CI RED`, `SMOKE RED`, `CIRCUIT BREAKER`, `RC READY`. If `factory notify` exits non-zero, post the same text as a ticket comment and flag the failed push.
+Prefix is one of `BLOCKED`, `ESCALATED`, `CI RED`, `SMOKE RED`, `CIRCUIT BREAKER`, `RC READY`. Notify **only** for those six events (routine progress — claims, PRs opened, clean merges — goes to the ticket and run report, never here). If `factory notify` exits non-zero, post the same text as a ticket comment and flag the failed push.
 
 Check `docs/product-decisions.md`, `docs/`, and the tracker overview before blocking on product intent; record any newly resolved decision.
 
 ### Non-blocking coordinator default
 
-Keep the main session unblocked as coordinator for multi-file edits, multi-perspective reviews, and slow runs. Delegate leaf work and checks to isolated subagents routed by difficulty tier (`tier:light`, `tier:standard`, `tier:strong`), enforcing `reviewer != implementer` as a hard invariant. Wait on native subagent completion rather than polling in `sleep`.
+Keep the main session unblocked as coordinator for multi-file edits, multi-perspective reviews, and slow runs. Delegate leaf work and checks to isolated subagents routed by difficulty tier (`tier:light`, `tier:standard`, `tier:strong`), enforcing `reviewer != implementer` as a hard invariant (review runs in a separate conversation and separate model/harness family where available; the implementer never self-approves). Wait on native subagent completion rather than polling in `sleep`.
 
 ### Waiting
 
 **Never `sleep N` and hope.** Wait on the actual condition:
 
-- **CI:** `factory wait-ci --pr <N>` (or `--no-wait` for one-shot REST snapshot, or `factory wait-ci <sha>`). Uses REST API with >=60s poll interval (30s floor) and checks all commit check-runs; avoid tight `gh pr checks` / `gh api` polling loops that trip secondary rate limits.
+- **CI:** `factory wait-ci --pr <N>` (or `--no-wait` for one-shot REST snapshot, or `factory wait-ci <sha>`). Uses REST API with >=60s poll interval (30s floor) and requires **every check-run on the commit to be completed and successful** regardless of whether a single workflow exited 0; avoid tight `gh pr checks` / `gh api` polling loops that trip secondary rate limits.
 - **Readiness:** bounded condition poll (`for i in $(seq 60); do curl -sf localhost:4222 >/dev/null && break; sleep 2; done`).
 - **Background jobs:** `wait` or native task/subagent wakeup. **Never end your turn while background jobs are running.**
 - **Long verify (>10 min):** run `<verify-cmd> >verify.log 2>&1; echo $? >verify.status` and poll `test -f verify.status && cat verify.status || echo "still running"` rather than trusting auto-backgrounded exit codes or `| tail` pipes.
@@ -147,7 +147,7 @@ Factory-spawned runs get an isolated headless Chrome via `--mcp-config`.
 - **Assert origin before trusting a read** (verify host/port matches your ticket's app).
 - **Re-read after reload** (`location.reload()` can transiently return pre-reload DOM).
 
-On stale/deadlocked IDE browser tools, run **one bounded recovery** (`list_pages`/`tabs` once, discard cached tab IDs, pick/create fresh page, navigate once); if it still fails, switch to an isolated headless driver (`$FACTORY_ROOT/bin/chrome-headless.sh` with a `mktemp -d` profile and file-watcher readiness on `DevToolsActivePort`, reaping only your own PID/profile afterward; never kill another process's Chrome). Raw `curl`/DOM dumps are not interactive browser verification; browser failure on a required UX critique is `NOT-ASSESSED`, not approval.
+On stale/deadlocked IDE browser tools, run **one bounded recovery** (`list_pages`/`tabs` once, discard cached tab IDs, pick/create fresh page, navigate once); if it still fails, switch to an isolated headless driver (`$FACTORY_ROOT/bin/chrome-headless.sh` with a `mktemp -d` profile and file-watcher readiness on `DevToolsActivePort`, reaping only your own PID/profile afterward; never kill another process's Chrome; if `FACTORY_ROOT` is unset, run `factory doctor` and stop rather than guessing). Raw `curl`/DOM dumps are not interactive browser verification; browser failure on a required UX critique is `NOT-ASSESSED`, not approval. Reserve `BLOCKED` for critic startup/worktree mismatch; `SHIP` and `FIX-FIRST` require an exercised journey plus at least one observed page URL or screenshot path (static inspection never qualifies).
 
 ### Shell globs
 
@@ -159,7 +159,7 @@ Run control-plane tools from any cwd via `factory` on PATH (`bun build/emit.mjs 
 
 ### Tickets
 
-**Use `factory ticket` — not the Linear MCP or standalone `linear` CLI** (fallback: `bun "$FACTORY_ROOT/tools/ticket.mjs"`). `claim` exits non-zero on race loss (take the next ticket). Never mutate labels wholesale: always use `--add` / `--remove` via `factory ticket state`/`claim`. File discovered work via `factory ticket file` _before_ citing the returned ID in summary/handoff comments.
+**Use `factory ticket` — not the Linear MCP or standalone `linear` CLI** (fallback: `bun "$FACTORY_ROOT/tools/ticket.mjs"`). `claim` exits non-zero on race loss (take the next ticket). Never mutate labels wholesale: always use `--add` / `--remove` via `factory ticket state`/`claim`. `type:*` has eight values (`bug feature ui-ux security performance maintenance docs a11y` — `type:chore` fails); `area:*` is per-team; every new issue carries one `source:*` (`source:agent`, `source:human`, `source:sentry`, or `source:client-support`). File discovered work via `factory ticket file` _before_ citing the returned ID in summary/handoff comments.
 
 ### Secrets
 
