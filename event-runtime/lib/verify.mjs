@@ -28,7 +28,11 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { globToRegExp } from "../../orchestrator/owned-paths.mjs";
+import {
+  diagnoseVerificationCommandExecution,
+  globToRegExp,
+  parseManualVerificationOutcome,
+} from "../../orchestrator/owned-paths.mjs";
 import { canonicalJson, hashBytes, hashJson, sha256Hex } from "./canonical.mjs";
 import { resolveConfigPath } from "./config.mjs";
 import { validateDecisionRequest } from "./decision.mjs";
@@ -112,6 +116,9 @@ export const HANDOFF_DEPENDENCIES_MISSING = "handoff_dependencies_missing";
 export const HANDOFF_REASON_CODES = new Set([
   "handoff_verification_failed",
   "handoff_verification_unspecified",
+  "handoff_manual_verification_failed",
+  "handoff_manual_verification_blocked",
+  "handoff_manual_verification_missing_evidence",
   "handoff_owned_paths_violation",
   "handoff_pr_form_invalid",
   "run_trailer_unexpanded",
@@ -1111,9 +1118,21 @@ export function composeHandoffVerification(handoff) {
         );
       }
     }
-  } else if (handoff.reasonCode === "handoff_verification_unspecified") {
+  } else if (handoff.manualVerification?.outcome) {
     lines.push(
-      "- Verification: NONE — the ticket has no parseable `## Verification Command` and the repo declares no `verify:` command; the handoff is refused (fail-closed).",
+      `- Manual verification: ${handoff.manualVerification.outcome}${handoff.manualVerification.evidence ? ` — ${handoff.manualVerification.evidence}` : ""}`,
+    );
+  } else if (handoff.reasonCode === "handoff_verification_unspecified") {
+    const detail = handoff.verificationSpec?.diagnostic;
+    lines.push(
+      detail
+        ? `- Verification: NONE — ${detail} (and the repo declares no \`verify:\` command); the handoff is refused (fail-closed).`
+        : "- Verification: NONE — the ticket has no parseable `## Verification Command` and the repo declares no `verify:` command; the handoff is refused (fail-closed).",
+    );
+  }
+  if (primary && handoff.manualVerification?.outcome) {
+    lines.push(
+      `- Manual verification: ${handoff.manualVerification.outcome}${handoff.manualVerification.evidence ? ` — ${handoff.manualVerification.evidence}` : ""}`,
     );
   }
   if (handoff.repoVerify && handoff.repoVerify !== primary)
@@ -2346,6 +2365,11 @@ function verifyCompleted({
       worktreeRecord.handoff.verificationCommand.trim()
         ? worktreeRecord.handoff.verificationCommand.trim()
         : null;
+    const verificationSpec = worktreeRecord.handoff?.verificationSpec ?? null;
+    const isManualOnly =
+      !ticketCommand &&
+      verificationSpec?.mode === "manual" &&
+      verificationSpec?.ok === true;
     const ownedPaths = Array.isArray(worktreeRecord.handoff?.ownedPaths)
       ? worktreeRecord.handoff.ownedPaths
       : [];
@@ -2354,6 +2378,30 @@ function verifyCompleted({
       (ownedPaths.length > 0 && !ownedPaths.includes("**"));
     const conformance = policyOwnedPathsConformance();
     const claim = candidate.artifact?.verification ?? null;
+    const rawManual =
+      candidate.artifact?.manualVerification ??
+      (claim?.manualOutcome || claim?.manualEvidence
+        ? { outcome: claim.manualOutcome, evidence: claim.manualEvidence }
+        : null);
+    const parsedManual = rawManual
+      ? {
+          outcome:
+            typeof rawManual.outcome === "string" &&
+            ["pass", "fail", "blocked"].includes(
+              rawManual.outcome.trim().toLowerCase(),
+            )
+              ? rawManual.outcome.trim().toLowerCase()
+              : null,
+          evidence:
+            typeof rawManual.evidence === "string" && rawManual.evidence.trim()
+              ? rawManual.evidence.trim()
+              : null,
+        }
+      : parseManualVerificationOutcome(
+          [claim?.output, candidate.artifact?.summary]
+            .filter(Boolean)
+            .join("\n"),
+        );
     handoff = {
       ticket: worktreeRecord.ticket ?? spec.input?.ticket ?? null,
       repo: worktreeRecord.repo ?? spec.input?.repo ?? null,
@@ -2362,6 +2410,15 @@ function verifyCompleted({
       prUrl: candidate.artifact?.prUrl ?? null,
       runId: spec.runId,
       verification: null,
+      verificationSpec,
+      manualVerification:
+        isManualOnly || parsedManual.outcome
+          ? {
+              required: isManualOnly,
+              outcome: parsedManual.outcome,
+              evidence: parsedManual.evidence,
+            }
+          : null,
       repoVerify: null,
       eventRuntimeLibVerify: null,
       webBuild: null,
@@ -2416,11 +2473,11 @@ function verifyCompleted({
       handoffFailureOutput(obs, { timeoutMs: verifyTimeoutMs });
 
     // Fail-closed: something must stand behind the Verification line.
-    if (!worktreeRecord.verify && !ticketCommand) {
-      refuse(
-        "handoff_verification_unspecified",
-        "handoff_verification_unspecified: the ticket has no parseable `## Verification Command` and the repo declares no `verify:` command",
-      );
+    if (!worktreeRecord.verify && !ticketCommand && !isManualOnly) {
+      const detail = verificationSpec?.diagnostic
+        ? `handoff_verification_unspecified: ${verificationSpec.diagnostic} (and the repo declares no \`verify:\` command)`
+        : "handoff_verification_unspecified: the ticket has no parseable `## Verification Command` and the repo declares no `verify:` command";
+      refuse("handoff_verification_unspecified", detail);
     }
 
     // The guest has no network and receives only this worktree as a mount.
@@ -2534,14 +2591,51 @@ function verifyCompleted({
       handoff.verification = obs;
       if (!obs.passed) {
         const reasonCode = handoffFailureReasonCode(obs, { worktreePath });
+        const execDiag = diagnoseVerificationCommandExecution(obs);
         refuse(
           reasonCode,
-          `ticket_verify_failed: ${handoffWhy(obs)}; sandbox_limits: ${handoffSandboxLimits(obs.sandbox.tmpfsMb)}`,
+          execDiag
+            ? `ticket_verify_failed: ${execDiag.detail}; ${handoffWhy(obs)}; sandbox_limits: ${handoffSandboxLimits(obs.sandbox.tmpfsMb)}`
+            : `ticket_verify_failed: ${handoffWhy(obs)}; sandbox_limits: ${handoffSandboxLimits(obs.sandbox.tmpfsMb)}`,
         );
       }
       handoffChecks.push("ticket_verify_passed");
     } else {
       handoff.verification = handoff.repoVerify;
+    }
+
+    // 2b. Structured Manual Verification gate (first-class manual-only route
+    // or explicit manual QA outcome alongside an automated command).
+    if (isManualOnly) {
+      if (!parsedManual.outcome || !parsedManual.evidence) {
+        refuse(
+          "handoff_manual_verification_missing_evidence",
+          "handoff_manual_verification_missing_evidence: structured Manual Verification requires a recorded outcome (pass | fail | blocked) and concrete evidence",
+        );
+      }
+      if (parsedManual.outcome === "fail") {
+        refuse(
+          "handoff_manual_verification_failed",
+          `handoff_manual_verification_failed: manual verification failed — ${parsedManual.evidence}`,
+        );
+      }
+      if (parsedManual.outcome === "blocked") {
+        refuse(
+          "handoff_manual_verification_blocked",
+          `handoff_manual_verification_blocked: manual verification blocked — ${parsedManual.evidence}`,
+        );
+      }
+      handoffChecks.push("manual_verification_passed");
+    } else if (parsedManual.outcome === "fail") {
+      refuse(
+        "handoff_manual_verification_failed",
+        `handoff_manual_verification_failed: manual verification failed — ${parsedManual.evidence ?? "no details recorded"}`,
+      );
+    } else if (parsedManual.outcome === "blocked") {
+      refuse(
+        "handoff_manual_verification_blocked",
+        `handoff_manual_verification_blocked: manual verification blocked — ${parsedManual.evidence ?? "no details recorded"}`,
+      );
     }
 
     // 3. The full event-runtime/lib suite for a changed lib file. A ticket

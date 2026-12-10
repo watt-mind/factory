@@ -10,6 +10,9 @@ repos:
     color: orange # Optional UI colour metadata.
     team: WM # Optional tracker team identifier.
     project: Factory # Optional tracker project name.
+    # Optional organizational/project memory bank slug (e.g. `proj-my-product`).
+    # Multi-repo products share one project bank; omit to use the org default.
+    # memory_bank: proj-factory
     # Which tracker holds this repo's tickets: linear | github | memory.
     # Omit to inherit config/policy.yaml's controlPlane.kind (itself defaulting
     # to linear). Setting it per repo is what lets one factory instance run

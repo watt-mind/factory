@@ -13,7 +13,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseOwnedPaths } from "./owned-paths.mjs";
+import { parseOwnedPaths, parseVerificationSpec } from "./owned-paths.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const FORM = path.join(
@@ -61,9 +61,34 @@ describe("agent-ready issue form", () => {
       "Source File Pointers",
       "Owned Paths",
       "Verification Command",
+      "Manual Verification",
     ]) {
       expect(form).toContain(`label: ${label}`);
     }
+  });
+
+  test("rendered command-based and structured manual-only templates satisfy parseVerificationSpec (GH-2500)", () => {
+    const cmdSpec = parseVerificationSpec(
+      renderedIssueBody("- orchestrator/doctor.mjs"),
+    );
+    expect(cmdSpec.ok).toBe(true);
+    expect(cmdSpec.mode).toBe("command");
+
+    const manualBody = [
+      "### Owned Paths",
+      "",
+      "- app/styles/mobile.css",
+      "",
+      "### Manual Verification",
+      "",
+      "- **Setup:** Local dev server at 390px viewport with seeded user",
+      "- **Steps:** Open /settings and toggle compact mode",
+      "- **Pass criteria:** No horizontal overflow and toggle state persists",
+      "- **Evidence:** Before/after screenshots attached to PR",
+    ].join("\n");
+    const manualSpec = parseVerificationSpec(manualBody);
+    expect(manualSpec.ok).toBe(true);
+    expect(manualSpec.mode).toBe("manual");
   });
 
   test("its Owned Paths output parses to the paths the author typed", () => {

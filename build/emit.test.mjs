@@ -1482,3 +1482,63 @@ test("splitFrontmatter parses Prettier-wrapped multi-line YAML scalars", () => {
   expect(fm["argument-hint"]).toBe("[--dry-run] [--limit N]");
   expect(body.trim()).toBe("Body line.");
 });
+
+test("interactive commands and event-runtime scan prompts stay aligned on Backlog Review Receipt contract", () => {
+  const promptFiles = [
+    ["shared", "commands", "factory-sweep.md"],
+    ["shared", "commands", "factory-triage.md"],
+    ["shared", "commands", "factory-unblock.md"],
+    ["event-runtime", "agents", "sweep-scan.md"],
+    ["event-runtime", "agents", "triage-scan.md"],
+  ];
+
+  for (const rel of promptFiles) {
+    const text = readFileSync(path.join(ROOT, ...rel), "utf8");
+    expect(text).toContain("## Backlog Review Receipt");
+    expect(text).toContain("Disposition");
+    expect(text).toContain("Evidence");
+    expect(text).toContain("Review again when");
+    expect(text).toContain("Reviewed at");
+    expect(text).toMatch(/confirmed.*monitor.*blocked.*retired/);
+    expect(text).toMatch(/Labels alone never hide tickets/i);
+    expect(text).toMatch(/dispatch eligibility stays independent/i);
+  }
+
+  for (const rel of [
+    ["shared", "commands", "factory-triage.md"],
+    ["event-runtime", "agents", "triage-scan.md"],
+  ]) {
+    const text = readFileSync(path.join(ROOT, ...rel), "utf8");
+    expect(text).toContain("Backlog");
+    expect(text).toContain("zero-inbox");
+  }
+});
+
+test("emit packages shared/hooks/hooks.json into plugins/core, dist/gemini, and dist/codex", () => {
+  const src = readFileSync(
+    path.join(ROOT, "shared", "hooks", "hooks.json"),
+    "utf8",
+  );
+  const dstPath = path.join(ROOT, "plugins", "core", "hooks", "hooks.json");
+  expect(existsSync(dstPath)).toBe(true);
+  const dst = readFileSync(dstPath, "utf8");
+  expect(dst).toBe(src);
+  const parsed = JSON.parse(dst);
+  expect(parsed.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command).toBe(
+    "factory guard-hook",
+  );
+
+  const agyPath = path.join(ROOT, "dist", "gemini", "hooks.json");
+  expect(existsSync(agyPath)).toBe(true);
+  const agy = JSON.parse(readFileSync(agyPath, "utf8"));
+  expect(agy["factory-guard"]?.PreToolUse?.[0]?.hooks?.[0]?.command).toBe(
+    "factory guard-hook --harness antigravity",
+  );
+
+  const codexPath = path.join(ROOT, "dist", "codex", "hooks.json");
+  expect(existsSync(codexPath)).toBe(true);
+  const codex = JSON.parse(readFileSync(codexPath, "utf8"));
+  expect(codex.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command).toBe(
+    "factory guard-hook --harness codex",
+  );
+});

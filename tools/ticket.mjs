@@ -92,6 +92,7 @@ import {
 } from "../lib/control-plane/labels.mjs";
 import {
   parseOwnedPaths,
+  parseVerificationSpec,
   ownedPathsClosureGaps,
   readPinManifestRequirements,
   formatOwnedPathClosureGaps,
@@ -1092,6 +1093,35 @@ export function resolveControlPlaneForList({
   return { kind: null, repoName: cwdRepoName };
 }
 
+const warnedMismatches = new Set();
+
+/**
+ * Warn when a Linear issue key is used from inside a repository configured
+ * with `control_plane: github` (without an explicit `--repo` override).
+ * Returns the warning text or `null`.
+ */
+export function controlPlaneMismatchWarning({
+  ticketArg,
+  cwd = process.cwd(),
+  repos,
+  repoFlag = flag("repo"),
+} = {}) {
+  if (repoFlag || !isLinearIssueKey(ticketArg)) return null;
+  let cwdRepoName;
+  try {
+    cwdRepoName = resolveRepoName({ cwd, repos, repoFlag: undefined });
+  } catch {
+    return null;
+  }
+  const cwdRepo = cwdRepoName ? repos?.get?.(cwdRepoName) : null;
+  if (cwdRepo?.controlPlane !== "github") return null;
+  const key = String(ticketArg).trim();
+  return (
+    `warning: ${key} is a Linear key, but repo "${cwdRepo.name}" uses control_plane: github ` +
+    `(PR "Fixes ${key}" will not auto-close on GitHub and queue visibility is split).`
+  );
+}
+
 function controlPlane(
   ticketArg = positional[0],
   {
@@ -1144,6 +1174,15 @@ function controlPlane(
     return loadControlPlane(repoName ? { root, repoName } : { root });
   }
   const { kind, repoName } = resolveControlPlaneTarget({ ticketArg, repos });
+  const mismatch = controlPlaneMismatchWarning({
+    ticketArg,
+    repos,
+    repoFlag: flag("repo"),
+  });
+  if (mismatch && !warnedMismatches.has(mismatch)) {
+    warnedMismatches.add(mismatch);
+    process.stderr.write(`${mismatch}\n`);
+  }
   if (kind) return loadControlPlane({ root, kind });
   return loadControlPlane(repoName ? { root, repoName } : { root });
 }
@@ -1288,6 +1327,15 @@ export function closureCheckMessages(issue) {
     pinManifestRequirements: requirements,
   });
   return formatOwnedPathClosureGaps(gaps);
+}
+
+/**
+ * Validate verification readiness before adding `ai:agent-ready`, using the
+ * exact same parser/contract as `label-guard.mjs` and dispatch/handoff.
+ */
+export function verificationCheckMessages(issue) {
+  const spec = parseVerificationSpec(issue?.description ?? "");
+  return spec.ok ? [] : [spec.diagnostic];
 }
 
 const GIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
@@ -1487,6 +1535,7 @@ const VALUE_FLAGS = new Set([
   "label",
   "limit",
   "merge-sha",
+  "model",
   "minutes",
   "parent",
   "pr",
@@ -1633,14 +1682,16 @@ const VERB_HELP = {
   claim: {
     summary: "Claim a ticket (In Progress, assign, swap claim labels)",
     usage:
-      "factory ticket claim <ISSUE-ID> [--agent <claude|codex|gemini>] [--repo <name>] [--json]",
+      "factory ticket claim <ISSUE-ID> [--agent <claude|codex|gemini|antigravity|agy|cursor|pi>] [--model <model>] [--repo <name>] [--json]",
     flags: [
       "--agent <name>  Agent harness label (default: claude)",
+      "--model <id>    Optional exact model ID recorded as claim attribution comment",
       "--repo <name>   Force a configured repository's control plane",
       "--json          Print raw JSON output",
     ],
     examples: [
-      "factory ticket claim CLNT-616 --agent claude",
+      "factory ticket claim CLNT-616 --agent claude --model claude-opus-4-6",
+      "factory ticket claim CLNT-9354 --agent antigravity --model gemini-4-neon",
       "factory ticket claim GH-2426",
     ],
   },
@@ -1900,6 +1951,26 @@ export function formatHelp(verbName = null) {
   ].join("\n");
 }
 
+/**
+ * Claim a ticket via the control plane and, when `--model` is supplied and the
+ * claim wins the race, post a concise attribution comment (`Claimed by
+ * <harness> (<model>)`) so exact model attribution is visible on the ticket
+ * without polluting workspace labels (GH-2498).
+ */
+export async function claimTicket(
+  cp,
+  key,
+  { harness = "claude", model = null } = {},
+) {
+  const result = await cp.claim(key, { harness });
+  const trimmedModel = typeof model === "string" ? model.trim() : "";
+  if (result.ok && trimmedModel) {
+    await commentWithRetry(cp, key, `Claimed by ${harness} (${trimmedModel})`);
+    return { ...result, harness, model: trimmedModel };
+  }
+  return result;
+}
+
 const VERBS = {
   async get() {
     const key = normalizeTicketRef(positional[0]);
@@ -1925,13 +1996,15 @@ const VERBS = {
   async claim() {
     const key = normalizeTicketRef(positional[0]);
     const harness = flag("agent", "claude");
+    const model = flag("model")?.trim() || null;
     // Linear has no compare-and-swap; the adapter's read-back IS the
     // concurrency control. `ok: false` is a lost race, not a transport error.
-    const result = await controlPlane(key).claim(key, { harness });
+    const cp = controlPlane(key);
+    const result = await claimTicket(cp, key, { harness, model });
     out(
       result,
       result.ok
-        ? `claimed ${key} as ${result.assignee}`
+        ? `claimed ${key} as ${result.assignee}${model ? ` (${harness} / ${model})` : ""}`
         : `LOST RACE on ${key} — now assigned to ${result.assignee ?? "someone else"}; take the next ticket`,
     );
     if (!result.ok) process.exit(1);
@@ -2145,6 +2218,12 @@ const VERBS = {
           `Cannot add ai:agent-ready on ${key}: Owned Paths closure policy not satisfied:\n${gaps.map((g) => `- ${g}`).join("\n")}`,
         );
       }
+      const verificationGaps = verificationCheckMessages(issue);
+      if (verificationGaps.length) {
+        throw new Error(
+          `Cannot add ai:agent-ready on ${key}: verification readiness not satisfied:\n${verificationGaps.map((g) => `- ${g}`).join("\n")}`,
+        );
+      }
     }
 
     await transitionThenComment(
@@ -2219,6 +2298,14 @@ const VERBS = {
       ...(has("todo") ? ["ai:agent-ready"] : []),
       ...flagAll("label"),
     ];
+    if (wanted.includes("ai:agent-ready")) {
+      const verificationGaps = verificationCheckMessages({ description: body });
+      if (verificationGaps.length) {
+        throw new Error(
+          `Cannot create ticket with ai:agent-ready: verification readiness not satisfied:\n${verificationGaps.map((g) => `- ${g}`).join("\n")}`,
+        );
+      }
+    }
     await fileTicket(cp, {
       team,
       title,

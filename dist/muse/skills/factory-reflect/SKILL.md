@@ -25,7 +25,8 @@ Route every accepted finding to the **narrowest durable home** that matches its 
 2. **Existing project skill (`<repo>/.claude/skills/<name>/SKILL.md`):** Domain invariants, verification recipes, API/SDK quirks, build budgets, or formal-verify helpers scoped to this repository. Update existing sections or tune `description` before creating a new skill.
 3. **New project skill (`<repo>/.claude/skills/<kebab-name>/SKILL.md`):** Only when no existing skill owns the domain and the workflow will genuinely recur across future sessions.
 4. **Repo docs (`<repo>/AGENTS.md` or `<repo>/docs/product-decisions.md`):** Repo-wide commands, layout contracts, or human product decisions recorded cleanly under `origin/<base>`.
-5. **Factory shared skills (`$FACTORY_ROOT/shared/skills/<name>/SKILL.md`):** Only when the lesson applies across multiple repositories and harnesses.
+5. **Organizational / project memory (when an MCP memory server is attached):** Durable cross-repo product decisions, domain rules, stakeholder preferences, or operational lessons (`retain`) — never code snippets, file paths, or DB schemas that belong in Git.
+6. **Factory shared skills (`$FACTORY_ROOT/shared/skills/<name>/SKILL.md`):** Only when the lesson applies across multiple repositories and harnesses.
 
 ## Workflow
 

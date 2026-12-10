@@ -325,4 +325,14 @@ describe("shared child environment", () => {
     expect(output.EXTRA_SECRET).toBeUndefined();
     expect(output.ADAPTER_SECRET).toBeUndefined();
   });
+
+  test("defaults non-interactive git env vars to prevent editor hangs (F-17, GH-2488)", () => {
+    const output = safeChildEnvironment({});
+    expect(output.GIT_EDITOR).toBe("true");
+    expect(output.GIT_SEQUENCE_EDITOR).toBe("true");
+    expect(output.GIT_TERMINAL_PROMPT).toBe("0");
+
+    const overridden = safeChildEnvironment({ GIT_EDITOR: "cat" });
+    expect(overridden.GIT_EDITOR).toBe("cat");
+  });
 });
