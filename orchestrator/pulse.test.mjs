@@ -725,3 +725,109 @@ test("gatherPulse probes ~/.t3/worktrees when absent and when populated", async 
     rmSync(t3Dir, { recursive: true, force: true });
   }
 });
+
+test("gatherPulse skips recursive du -sk on healthy disks unless measureT3WorktreeSize is enabled (GH-2504)", async () => {
+  const t3Dir = mkdtempSync(path.join(tmpdir(), "pulse-t3-healthy-"));
+  try {
+    mkdirSync(path.join(t3Dir, "repo-a", "wt-1"), { recursive: true });
+    mkdirSync(path.join(t3Dir, "repo-a", "wt-2"), { recursive: true });
+
+    let duCalls = 0;
+    const healthyDiskProbe = (args) => {
+      if (args[0] === "df") {
+        // 50 GiB available (>= 2 * 5 GiB threshold)
+        return {
+          ok: true,
+          out: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 100000000 50000000 52428800 50% /\n",
+          err: "",
+        };
+      }
+      if (args[0] === "du") {
+        duCalls += 1;
+        return { ok: true, out: `2097152\t${t3Dir}\n`, err: "" };
+      }
+      return testWorkspaceProbe(args);
+    };
+
+    const fastPulse = await gatherPulse({
+      port: deadPort(),
+      webPort: deadPort(),
+      fetchLinear: false,
+      fetchGitHub: false,
+      workspaceProbe: healthyDiskProbe,
+      t3WorktreesDir: t3Dir,
+    });
+    expect(duCalls).toBe(0);
+    expect(fastPulse.capacity.diskFreeGb).toBe(50);
+    expect(fastPulse.capacity.t3WorktreeCount).toBe(2);
+    expect(fastPulse.capacity.t3WorktreeGb).toBeNull();
+
+    const explicitDuPulse = await gatherPulse({
+      port: deadPort(),
+      webPort: deadPort(),
+      fetchLinear: false,
+      fetchGitHub: false,
+      workspaceProbe: healthyDiskProbe,
+      t3WorktreesDir: t3Dir,
+      measureT3WorktreeSize: true,
+    });
+    expect(duCalls).toBe(1);
+    expect(explicitDuPulse.capacity.t3WorktreeCount).toBe(2);
+    expect(explicitDuPulse.capacity.t3WorktreeGb).toBe(2);
+  } finally {
+    rmSync(t3Dir, { recursive: true, force: true });
+  }
+});
+
+test("gatherPulse prefers async forge methods and runs GitHub probes concurrently (GH-2506)", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const delay = async (value) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, 25));
+    inFlight -= 1;
+    return value;
+  };
+
+  const asyncForge = {
+    prList() {
+      throw new Error("should use prListAsync");
+    },
+    runList() {
+      throw new Error("should use runListAsync");
+    },
+    prListAsync(_repo, { state }) {
+      if (state === "open") {
+        return delay([
+          {
+            number: 10,
+            title: "Async PR",
+            headRefName: "feat/x",
+            isDraft: false,
+            labels: [],
+            statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+          },
+        ]);
+      }
+      return delay([
+        { number: 9, mergedAt: new Date(Date.now() - 60_000).toISOString() },
+      ]);
+    },
+    runListAsync() {
+      return delay([{ databaseId: 1, status: "in_progress" }]);
+    },
+  };
+
+  const pulse = await gatherPulse({
+    port: deadPort(),
+    webPort: deadPort(),
+    fetchLinear: false,
+    forge: asyncForge,
+    workspaceProbe: testWorkspaceProbe,
+  });
+  expect(maxInFlight).toBe(3);
+  expect(pulse.prs.total).toBe(1);
+  expect(pulse.capacity.activeRuns).toBe(1);
+  expect(pulse.capacity.mergedLastHour).toBe(1);
+});

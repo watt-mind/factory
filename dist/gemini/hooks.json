@@ -1,0 +1,16 @@
+{
+  "factory-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|mcp__.*linear.*__(save_issue|save_comment|create_issue|update_issue)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "factory guard-hook --harness antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

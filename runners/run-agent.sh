@@ -147,6 +147,12 @@ UNSET_KEYS=("-u" "ANTHROPIC_API_KEY" "-u" "GEMINI_API_KEY" "-u" "GOOGLE_API_KEY"
 # it, --strict-mcp-config removes the Linear MCP and leaves no replacement.
 export FACTORY_ROOT="$ROOT"
 
+# Prevent non-interactive git commands (commit/merge/rebase) from hanging
+# waiting for an editor or terminal prompt (docs/friction-log.md F-17).
+export GIT_EDITOR="${GIT_EDITOR:-true}"
+export GIT_SEQUENCE_EDITOR="${GIT_SEQUENCE_EDITOR:-true}"
+export GIT_TERMINAL_PROMPT="${GIT_TERMINAL_PROMPT:-0}"
+
 # WM-795: point `factory notify` at the policy-configured transport so a clone
 # without a private notify.py still uses whatever `notify.command` the operator
 # set. bin/factory currently reads FACTORY_NOTIFY_SCRIPT as a python path;

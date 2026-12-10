@@ -307,6 +307,7 @@ cleanGenerated(
   path.join(CLAUDE, "commands"),
   path.join(CLAUDE, "skills"),
   path.join(CLAUDE, "agents"),
+  path.join(CLAUDE, "hooks"),
   path.join(CODEX, "agents"),
   path.join(CODEX, "skills"),
   path.join(CODEX, "prompts"),
@@ -505,6 +506,56 @@ function emitPack({
     emit(path.join(ROOT, "dist", "AGENTS.floor.md"), packFloor);
   else if (packFloor && pack.plugin)
     emit(path.join(ROOT, "dist", `AGENTS.floor.${pack.plugin}.md`), packFloor);
+
+  const packRoot = pack.builtin ? SHARED : path.dirname(skillsRoot);
+  const hooksFile = path.join(packRoot, "hooks", "hooks.json");
+  if (pack.plugin && existsSync(hooksFile)) {
+    const rawHooks = read(hooksFile);
+    emit(path.join(plugin, "hooks", "hooks.json"), rawHooks);
+    if (pack.builtin) {
+      const agyHooks = {
+        "factory-guard": {
+          PreToolUse: [
+            {
+              matcher:
+                "run_command|mcp__.*linear.*__(save_issue|save_comment|create_issue|update_issue)",
+              hooks: [
+                {
+                  type: "command",
+                  command: "factory guard-hook --harness antigravity",
+                  timeout: 5,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      emit(
+        path.join(GEMINI, "hooks.json"),
+        `${JSON.stringify(agyHooks, null, 2)}\n`,
+      );
+      const codexHooks = {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              hooks: [
+                {
+                  type: "command",
+                  command: "factory guard-hook --harness codex",
+                  timeout: 5,
+                },
+              ],
+            },
+          ],
+        },
+      };
+      emit(
+        path.join(CODEX, "hooks.json"),
+        `${JSON.stringify(codexHooks, null, 2)}\n`,
+      );
+    }
+  }
 }
 
 for (const loaded of loadedPacks) emitPack(loaded);

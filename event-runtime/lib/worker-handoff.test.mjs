@@ -402,6 +402,72 @@ describe("handoff verification gate (WM-718)", () => {
     expect(calls.returned[0].body).toContain("Verification: NONE");
   });
 
+  test("structured Manual Verification passes handoff with recorded pass+evidence, and refuses missing/fail/blocked (GH-2500)", async () => {
+    const manualDesc = `${OWNED}## Manual Verification
+- **Setup:** Local dev server at 390px mobile viewport with demo account.
+- **Steps:** Open /dashboard and open the navigation drawer.
+- **Pass criteria:** Drawer opens without horizontal overflow.
+- **Evidence:** Before/after screenshot attached to the PR.
+`;
+
+    // Missing manual outcome/evidence -> refused fail-closed
+    const missingSpec = handoffSpec({
+      repo: "wt-handoff-noverify",
+      ticket: "WM-25001",
+    });
+    const missingRun = await dispatch({
+      spec: missingSpec,
+      description: manualDesc,
+      adapter: agent({ files: { "src/feature/impl.txt": "done\n" } }),
+    });
+    expect(missingRun.summary.terminalState).toBe("FAILED");
+    expect(missingRun.summary.reasonCode).toBe(
+      "handoff_manual_verification_missing_evidence",
+    );
+
+    // Recorded blocked outcome -> refused with blocked reason
+    const blockedSpec = handoffSpec({
+      repo: "wt-handoff-noverify",
+      ticket: "WM-25002",
+    });
+    const blockedRun = await dispatch({
+      spec: blockedSpec,
+      description: manualDesc,
+      adapter: agent({
+        files: { "src/feature/impl.txt": "done\n" },
+        claim: {
+          output:
+            "- Manual verification: blocked — demo OAuth tenant unavailable",
+        },
+      }),
+    });
+    expect(blockedRun.summary.terminalState).toBe("FAILED");
+    expect(blockedRun.summary.reasonCode).toBe(
+      "handoff_manual_verification_blocked",
+    );
+
+    // Recorded pass outcome + evidence -> accepted even with no repo verify:
+    const passSpec = handoffSpec({
+      repo: "wt-handoff-noverify",
+      ticket: "WM-25003",
+    });
+    const passRun = await dispatch({
+      spec: passSpec,
+      description: manualDesc,
+      adapter: agent({
+        files: { "src/feature/impl.txt": "done\n" },
+        claim: {
+          output:
+            "- Manual verification: pass — attached 390px mobile screenshot showing clean drawer",
+        },
+      }),
+    });
+    expect(passRun.summary.terminalState).toBe("COMPLETED");
+    expect(passRun.calls.comments[0].body).toContain(
+      "- Manual verification: pass — attached 390px mobile screenshot showing clean drawer",
+    );
+  });
+
   sandboxTest(
     "without a Verification Command the repo verify stands in and the run completes with a worker-observed line",
     async () => {

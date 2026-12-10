@@ -40,6 +40,7 @@ import {
   unclaimTicket,
   fileTicket,
   closureCheckMessages,
+  verificationCheckMessages,
   doneCheckMessages,
   descriptionReplacementRequest,
   replacementSucceeded,
@@ -49,6 +50,8 @@ import {
   resolveRepoNameForFile,
   isLinearIssueKey,
   parseGithubRemoteSlug,
+  claimTicket,
+  controlPlaneMismatchWarning,
   resolveControlPlaneTarget,
   resolveControlPlaneForList,
   summarizeTicketForList,
@@ -2470,6 +2473,61 @@ test("unit helpers: isLinearIssueKey, parseGithubRemoteSlug, normalizeTicketRef 
     }),
   ).toEqual({ kind: null, repoName: "factory" });
 
+  // controlPlaneMismatchWarning warns when a Linear key is used inside a
+  // control_plane: github repo without an explicit --repo override.
+  const mixedRepos = new Map([
+    [
+      "factory",
+      {
+        name: "factory",
+        path: "/srv/factory",
+        github: "watt-mind/factory",
+        controlPlane: "github",
+      },
+    ],
+    [
+      "legalease",
+      {
+        name: "legalease",
+        path: "/srv/legalease",
+        github: "watt-mind/legalease",
+        controlPlane: "linear",
+      },
+    ],
+  ]);
+  const mismatch = controlPlaneMismatchWarning({
+    ticketArg: "WM-1152",
+    cwd: "/srv/factory",
+    repos: mixedRepos,
+    repoFlag: null,
+  });
+  expect(mismatch).toContain("WM-1152");
+  expect(mismatch).toContain("control_plane: github");
+  expect(
+    controlPlaneMismatchWarning({
+      ticketArg: "WM-1152",
+      cwd: "/srv/factory",
+      repos: mixedRepos,
+      repoFlag: "factory",
+    }),
+  ).toBeNull();
+  expect(
+    controlPlaneMismatchWarning({
+      ticketArg: "GH-2486",
+      cwd: "/srv/factory",
+      repos: mixedRepos,
+      repoFlag: null,
+    }),
+  ).toBeNull();
+  expect(
+    controlPlaneMismatchWarning({
+      ticketArg: "WM-1152",
+      cwd: "/srv/legalease",
+      repos: mixedRepos,
+      repoFlag: null,
+    }),
+  ).toBeNull();
+
   expect(formatHelp()).toContain("Usage: factory ticket");
   expect(formatHelp("file")).toContain("--project");
   expect(formatHelp("show")).toContain("factory ticket get");
@@ -3032,4 +3090,89 @@ test("CLI file validates --body-file / --body / --todo / --state conflicts and f
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("claimTicket records model attribution comment only when --model is given and claim succeeds (GH-2498)", async () => {
+  const comments = [];
+  const cp = {
+    async claim(key, { harness }) {
+      return { ok: true, identifier: key, assignee: "Laszlo Racz", harness };
+    },
+    async comment(key, body) {
+      comments.push([key, body]);
+    },
+  };
+
+  const withModel = await claimTicket(cp, "CLNT-9354", {
+    harness: "antigravity",
+    model: "gemini-4-neon",
+  });
+  expect(withModel).toMatchObject({
+    ok: true,
+    harness: "antigravity",
+    model: "gemini-4-neon",
+  });
+  expect(comments).toEqual([
+    ["CLNT-9354", "Claimed by antigravity (gemini-4-neon)"],
+  ]);
+
+  comments.length = 0;
+  const withoutModel = await claimTicket(cp, "CLNT-9355", { harness: "codex" });
+  expect(withoutModel.ok).toBe(true);
+  expect(comments).toEqual([]);
+
+  const lostCp = {
+    async claim(key) {
+      return { ok: false, identifier: key, assignee: "Other Agent" };
+    },
+    async comment(key, body) {
+      comments.push([key, body]);
+    },
+  };
+  const lost = await claimTicket(lostCp, "CLNT-9356", {
+    harness: "claude",
+    model: "claude-opus-4-6",
+  });
+  expect(lost.ok).toBe(false);
+  expect(comments).toEqual([]);
+});
+
+test("verificationCheckMessages enforces shared verification contract before ai:agent-ready promotion (GH-2500)", () => {
+  expect(
+    verificationCheckMessages({
+      description:
+        "## Verification Command\n`bun test tools/ticket.test.mjs`\n",
+    }),
+  ).toEqual([]);
+
+  expect(
+    verificationCheckMessages({
+      description: `## Manual Verification
+- **Setup:** Staging env with demo user
+- **Steps:** Open /billing and click Export
+- **Pass criteria:** CSV downloads with current month rows
+- **Evidence:** Screenshot of downloaded CSV attached`,
+    }),
+  ).toEqual([]);
+
+  const embedded = verificationCheckMessages({
+    description:
+      "## Acceptance Criteria\n- [ ] `bun test tools/ticket.test.mjs` passes\n",
+  });
+  expect(embedded).toHaveLength(1);
+  expect(embedded[0]).toContain(
+    "embedded outside a supported verification section",
+  );
+
+  const generic = verificationCheckMessages({
+    description: "## Verification Command\n`git diff --check`\n",
+  });
+  expect(generic).toHaveLength(1);
+  expect(generic[0]).toContain("generic or vague substitute");
+
+  const incomplete = verificationCheckMessages({
+    description: "## Manual Verification\n- **Setup:** Local dev server\n",
+  });
+  expect(incomplete).toHaveLength(1);
+  expect(incomplete[0]).toContain("Incomplete Manual Verification");
 });
