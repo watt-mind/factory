@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import {
   existsSync,
@@ -794,6 +795,513 @@ describe("concurrency, chunked flushing, R2 retry, and PID lockfile", () => {
       expect(res.errors).toBe(0);
       expect(res.rawUploaded).toBe(1);
       expect(rawAttempts).toBe(2);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Muse and OpenCode provider-layer collection", () => {
+  test("discovers Muse session.jsonl (skipping .msp-view-*), summarizes runtime events, and never prunes Muse locally", async () => {
+    const home = makeTempHome();
+    try {
+      const museRoot = path.join(home, ".local", "share", "muse", "sessions");
+      const mainFile = path.join(
+        museRoot,
+        "2026",
+        "12",
+        "12",
+        "01a26c65-1bf7-7000-8eef-c2209b2c3825",
+        "session.jsonl",
+      );
+      const subFile = path.join(
+        museRoot,
+        "2026",
+        "12",
+        "12",
+        "01a26c65-1bf7-7000-8eef-c2209b2c3825",
+        "subagent",
+        "01a26e81-68cd-7f50-81d1-323a1f2b5c26",
+        "session.jsonl",
+      );
+      const decoySnapshot = path.join(
+        museRoot,
+        ".msp-view-g15",
+        "01a26c65-1bf7-7000-8eef-c2209b2c3825",
+        "snapshot-1.json",
+      );
+      const decoySession = path.join(
+        museRoot,
+        ".msp-view-g15",
+        "01a26c65-1bf7-7000-8eef-c2209b2c3825",
+        "session.jsonl",
+      );
+      const lockFile = path.join(path.dirname(mainFile), ".session.lock");
+      mkdirSync(path.dirname(mainFile), { recursive: true });
+      mkdirSync(path.dirname(subFile), { recursive: true });
+      mkdirSync(path.dirname(decoySnapshot), { recursive: true });
+
+      const fakeSecret = ["ghp", "a".repeat(32)].join("_");
+      const lines = [
+        JSON.stringify({
+          schema_version: 1,
+          stream: {
+            kind: "session",
+            id: "01a26c65-1bf7-7000-8eef-c2209b2c3825",
+          },
+          recorded_at: 1797114895592493,
+          payload_type: "runtime.session.metadata",
+          payload: {
+            kind: "metadata",
+            record: {
+              model_id: "muse-wonder-1.0",
+              workspace_root: "/home/hdkiller/Develop/prodyai",
+            },
+          },
+        }),
+        JSON.stringify({
+          schema_version: 1,
+          stream: {
+            kind: "session",
+            id: "01a26c65-1bf7-7000-8eef-c2209b2c3825",
+          },
+          recorded_at: 1797114896000000,
+          payload_type: "runtime.session",
+          payload: {
+            kind: "run",
+            event: {
+              kind: "user_prompt_display",
+              prompt: "Check the PR merge queue",
+            },
+          },
+        }),
+        JSON.stringify({
+          schema_version: 1,
+          stream: {
+            kind: "session",
+            id: "01a26c65-1bf7-7000-8eef-c2209b2c3825",
+          },
+          recorded_at: 1797114898000000,
+          payload_type: "runtime.session",
+          payload: {
+            kind: "run",
+            event: {
+              kind: "assistant_tool_calls_committed",
+              tool_calls: [
+                {
+                  name: "bash",
+                  args: JSON.stringify({
+                    command: `TOKEN=${fakeSecret} git status`,
+                  }),
+                },
+              ],
+            },
+          },
+        }),
+        JSON.stringify({
+          schema_version: 1,
+          stream: {
+            kind: "session",
+            id: "01a26c65-1bf7-7000-8eef-c2209b2c3825",
+          },
+          recorded_at: 1797114900000000,
+          payload_type: "runtime.session",
+          payload: {
+            kind: "run",
+            event: {
+              kind: "assistant_message_committed",
+              text: "Merge queue is green.",
+            },
+          },
+        }),
+        JSON.stringify({
+          schema_version: 1,
+          stream: {
+            kind: "session",
+            id: "01a26c65-1bf7-7000-8eef-c2209b2c3825",
+          },
+          recorded_at: 1797114901000000,
+          payload_type: "runtime.session",
+          payload: {
+            kind: "run",
+            event: {
+              kind: "model_completed",
+              model: "muse-wonder-1.0",
+              usage: {
+                input_tokens: 1200,
+                output_tokens: 300,
+                cache_read_tokens: 500,
+                cache_write_tokens: 100,
+              },
+            },
+          },
+        }),
+        JSON.stringify({
+          schema_version: 1,
+          stream: {
+            kind: "session",
+            id: "01a26c65-1bf7-7000-8eef-c2209b2c3825",
+          },
+          recorded_at: 1797114902000000,
+          payload_type: "runtime.session",
+          payload: {
+            kind: "task",
+            event: { kind: "failed", reason: "exit 1" },
+          },
+        }),
+      ].join("\n");
+
+      writeFileSync(mainFile, `${lines}\n`);
+      writeFileSync(
+        subFile,
+        `${JSON.stringify({
+          schema_version: 1,
+          stream: {
+            kind: "session",
+            id: "01a26e81-68cd-7f50-81d1-323a1f2b5c26",
+          },
+          recorded_at: 1797114905000000,
+          payload_type: "runtime.session",
+          payload: {
+            kind: "run",
+            event: {
+              kind: "started",
+              prompt: "Subagent verification task",
+            },
+          },
+        })}\n`,
+      );
+      writeFileSync(decoySnapshot, "{}\n");
+      writeFileSync(decoySession, "{}\n");
+      writeFileSync(lockFile, "lock");
+
+      const oldDate = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
+      utimesSync(mainFile, oldDate, oldDate);
+
+      const discovered = discoverTraceFiles({ homeDir: home });
+      expect(discovered.length).toBe(2);
+      expect(discovered.every((d) => d.harness === "muse")).toBe(true);
+      expect(discovered.every((d) => d.noPrune === true)).toBe(true);
+
+      const s3 = makeFakeS3();
+      const pushedBatches = [];
+      const fetchFn = async (_url, init) => {
+        pushedBatches.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ successes: [], errors: [] }), {
+          status: 207,
+        });
+      };
+
+      const cfg = loadTraceSyncConfig({
+        env: {
+          TRACE_SYNC_HOST: "testhost",
+          TRACE_SYNC_USER: "hdkiller",
+          TRACE_SYNC_R2_BUCKET: "wm-session-traces",
+          TRACE_SYNC_R2_ENDPOINT: "https://r2.test",
+          TRACE_SYNC_R2_ACCESS_KEY_ID: "ak",
+          TRACE_SYNC_R2_SECRET_ACCESS_KEY: "sk",
+          TRACE_SYNC_LANGFUSE_URL: "https://lf.test",
+          TRACE_SYNC_LANGFUSE_PUBLIC_KEY: "pk",
+          TRACE_SYNC_LANGFUSE_SECRET_KEY: "sk",
+        },
+        homeDir: home,
+        configPath: path.join(home, "missing.env"),
+      });
+
+      const res = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        pruneLocal: true,
+        retentionDays: 1,
+        s3Client: s3,
+        fetchFn,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.rawUploaded).toBe(2);
+      expect(res.langfusePushed).toBe(2);
+      expect(res.prunedFiles).toBe(0);
+      expect(existsSync(mainFile)).toBe(true);
+      expect(res.byHarness.muse.files).toBe(2);
+
+      const allEvents = pushedBatches.flatMap((b) => b.batch);
+      const mainTrace = allEvents.find(
+        (ev) =>
+          ev.type === "trace-create" &&
+          ev.body.sessionId === "01a26c65-1bf7-7000-8eef-c2209b2c3825",
+      );
+      expect(mainTrace).toBeTruthy();
+      expect(mainTrace.body.name).toBe("muse:prodyai");
+      expect(mainTrace.body.input).toContain("Check the PR merge queue");
+      expect(mainTrace.body.output).toContain("Merge queue is green.");
+      expect(mainTrace.body.metadata.turns).toBe(1);
+      expect(mainTrace.body.metadata.tools).toBe(1);
+      expect(mainTrace.body.metadata.errors).toBe(1);
+
+      const mainGen = allEvents.find(
+        (ev) =>
+          ev.type === "generation-create" &&
+          ev.body.traceId === mainTrace.body.id,
+      );
+      expect(mainGen.body.model).toBe("muse-wonder-1.0");
+      expect(mainGen.body.usage.input).toBe(1200);
+      expect(mainGen.body.usage.output).toBe(300);
+      expect(JSON.stringify(allEvents)).not.toContain(fakeSecret);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("backs up OpenCode SQLite WAL-safely, pushes redacted sessions to Langfuse, and tracks time_updated idempotently", async () => {
+    const home = makeTempHome();
+    try {
+      const ocDir = path.join(home, ".local", "share", "opencode");
+      mkdirSync(ocDir, { recursive: true });
+      const dbPath = path.join(ocDir, "opencode.db");
+      const db = new Database(dbPath);
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE session (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          workspace_id TEXT,
+          parent_id TEXT,
+          slug TEXT NOT NULL,
+          directory TEXT NOT NULL,
+          path TEXT,
+          title TEXT NOT NULL,
+          version TEXT NOT NULL,
+          share_url TEXT,
+          summary_additions INTEGER,
+          summary_deletions INTEGER,
+          summary_files INTEGER,
+          summary_diffs TEXT,
+          metadata TEXT,
+          cost REAL DEFAULT 0 NOT NULL,
+          tokens_input INTEGER DEFAULT 0 NOT NULL,
+          tokens_output INTEGER DEFAULT 0 NOT NULL,
+          tokens_reasoning INTEGER DEFAULT 0 NOT NULL,
+          tokens_cache_read INTEGER DEFAULT 0 NOT NULL,
+          tokens_cache_write INTEGER DEFAULT 0 NOT NULL,
+          revert TEXT,
+          permission TEXT,
+          agent TEXT,
+          model TEXT,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          time_compacting INTEGER,
+          time_archived INTEGER
+        );
+        CREATE TABLE message (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+        CREATE TABLE part (
+          id TEXT PRIMARY KEY,
+          message_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          time_created INTEGER NOT NULL,
+          time_updated INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+      `);
+      const t0 = 1797114895000;
+      const t1 = 1797114905000;
+      db.prepare(
+        `INSERT INTO session (id, project_id, slug, directory, title, version, cost, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, agent, model, time_created, time_updated)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        "ses_test01",
+        "proj1",
+        "stellar-falcon",
+        "/Users/hdkiller/Develop/jepr",
+        "Review bugs",
+        "local",
+        0.42,
+        1000,
+        250,
+        500,
+        50,
+        "build",
+        JSON.stringify({
+          id: "moonshotai/kimi-k3",
+          providerID: "openrouter",
+        }),
+        t0,
+        t1,
+      );
+      db.prepare(
+        `INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)`,
+      ).run(
+        "msg_u1",
+        "ses_test01",
+        t0,
+        t0,
+        JSON.stringify({
+          role: "user",
+          model: { providerID: "openrouter", modelID: "moonshotai/kimi-k3" },
+        }),
+      );
+      db.prepare(
+        `INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)`,
+      ).run(
+        "msg_a1",
+        "ses_test01",
+        t1,
+        t1,
+        JSON.stringify({
+          role: "assistant",
+          modelID: "moonshotai/kimi-k3",
+        }),
+      );
+
+      const fakeSecret = ["ghp", "b".repeat(32)].join("_");
+      db.prepare(
+        `INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(
+        "prt_1",
+        "msg_u1",
+        "ses_test01",
+        t0,
+        t0,
+        JSON.stringify({ type: "text", text: "Find bugs in parser.ts" }),
+      );
+      db.prepare(
+        `INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(
+        "prt_2",
+        "msg_a1",
+        "ses_test01",
+        t0 + 2000,
+        t0 + 2000,
+        JSON.stringify({
+          type: "tool",
+          tool: "read",
+          state: {
+            status: "error",
+            input: { filePath: `/tmp/${fakeSecret}` },
+          },
+        }),
+      );
+      db.prepare(
+        `INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run(
+        "prt_3",
+        "msg_a1",
+        "ses_test01",
+        t1,
+        t1,
+        JSON.stringify({ type: "text", text: "Found 2 issues in parser.ts." }),
+      );
+      db.close();
+
+      const s3 = makeFakeS3();
+      const pushedBatches = [];
+      const fetchFn = async (_url, init) => {
+        pushedBatches.push(JSON.parse(init.body));
+        return new Response(JSON.stringify({ successes: [], errors: [] }), {
+          status: 207,
+        });
+      };
+
+      const cfg = loadTraceSyncConfig({
+        env: {
+          TRACE_SYNC_HOST: "testhost",
+          TRACE_SYNC_USER: "hdkiller",
+          TRACE_SYNC_R2_BUCKET: "wm-session-traces",
+          TRACE_SYNC_R2_ENDPOINT: "https://r2.test",
+          TRACE_SYNC_R2_ACCESS_KEY_ID: "ak",
+          TRACE_SYNC_R2_SECRET_ACCESS_KEY: "sk",
+          TRACE_SYNC_LANGFUSE_URL: "https://lf.test",
+          TRACE_SYNC_LANGFUSE_PUBLIC_KEY: "pk",
+          TRACE_SYNC_LANGFUSE_SECRET_KEY: "sk",
+        },
+        homeDir: home,
+        configPath: path.join(home, "missing.env"),
+      });
+
+      const first = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        s3Client: s3,
+        fetchFn,
+      });
+      expect(first.ok).toBe(true);
+      expect(first.rawUploaded).toBe(1);
+      expect(first.langfusePushed).toBe(1);
+      expect(first.byHarness.opencode.tracesPushed).toBe(1);
+      expect(
+        Array.from(s3.store.keys()).some(
+          (k) => k.includes("/opencode/") && k.endsWith("/opencode.db.gz"),
+        ),
+      ).toBe(true);
+
+      const firstEvents = pushedBatches.flatMap((b) => b.batch);
+      const ocTrace = firstEvents.find((ev) => ev.type === "trace-create");
+      expect(ocTrace.body.name).toBe("opencode:jepr");
+      expect(ocTrace.body.sessionId).toBe("ses_test01");
+      expect(ocTrace.body.input).toContain("Find bugs in parser.ts");
+      expect(ocTrace.body.output).toContain("Found 2 issues in parser.ts.");
+      expect(ocTrace.body.metadata.errors).toBe(1);
+      expect(JSON.stringify(firstEvents)).not.toContain(fakeSecret);
+
+      // Unchanged second run skips both R2 and Langfuse
+      const second = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        s3Client: s3,
+        fetchFn,
+      });
+      expect(second.ok).toBe(true);
+      expect(second.rawUploaded).toBe(0);
+      expect(second.langfusePushed).toBe(0);
+
+      // Mutating session time_updated syncs the updated session
+      const db2 = new Database(dbPath);
+      db2
+        .prepare("UPDATE session SET time_updated = ? WHERE id = ?")
+        .run(t1 + 5000, "ses_test01");
+      db2.close();
+
+      const third = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        s3Client: s3,
+        fetchFn,
+      });
+      expect(third.ok).toBe(true);
+      expect(third.rawUploaded).toBe(1);
+      expect(third.langfusePushed).toBe(1);
+
+      // Update DB, run r2Only first, then normal run -> Langfuse must still catch up
+      const db3 = new Database(dbPath);
+      db3
+        .prepare("UPDATE session SET time_updated = ? WHERE id = ?")
+        .run(t1 + 9000, "ses_test01");
+      db3.close();
+
+      const fourthR2Only = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        r2Only: true,
+        s3Client: s3,
+        fetchFn,
+      });
+      expect(fourthR2Only.ok).toBe(true);
+      expect(fourthR2Only.rawUploaded).toBe(1);
+      expect(fourthR2Only.langfusePushed).toBe(0);
+
+      const fifthCatchup = await runTraceSync({
+        config: cfg,
+        homeDir: home,
+        s3Client: s3,
+        fetchFn,
+      });
+      expect(fifthCatchup.ok).toBe(true);
+      expect(fifthCatchup.rawUploaded).toBe(0);
+      expect(fifthCatchup.langfusePushed).toBe(1);
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

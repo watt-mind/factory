@@ -20,6 +20,7 @@
  *   factory trace-sync --status [--json]
  */
 
+import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -227,7 +228,12 @@ export function redactSecrets(input) {
     );
 }
 
-function walkFiles(rootDir, predicate, out = []) {
+function walkFiles(
+  rootDir,
+  predicate,
+  out = [],
+  { skipHiddenDirs = false } = {},
+) {
   if (!rootDir || !existsSync(rootDir)) return out;
   let entries;
   try {
@@ -239,7 +245,8 @@ function walkFiles(rootDir, predicate, out = []) {
     const full = path.join(rootDir, entry.name);
     if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) {
-      walkFiles(full, predicate, out);
+      if (skipHiddenDirs && entry.name.startsWith(".")) continue;
+      walkFiles(full, predicate, out, { skipHiddenDirs });
     } else if (entry.isFile() && predicate(full, entry.name)) {
       out.push(full);
     }
@@ -355,6 +362,22 @@ export function discoverTraceFiles({
     });
   }
 
+  const museDir = path.join(homeDir, ".local", "share", "muse", "sessions");
+  for (const f of walkFiles(
+    museDir,
+    (_p, name) => name === "session.jsonl",
+    [],
+    { skipHiddenDirs: true },
+  )) {
+    add(f, museDir, {
+      source: "muse",
+      harness: "muse",
+      project: "employees",
+      extra: false,
+      noPrune: true,
+    });
+  }
+
   for (const ex of extraSources) {
     for (const f of walkFiles(ex.dir, (_p, name) => name.endsWith(".jsonl"))) {
       add(f, ex.dir, {
@@ -402,6 +425,24 @@ export function discoverEventRuntime({ homeDir = os.homedir() } = {}) {
     walMtimeMs: walStat?.isFile() ? walStat.mtimeMs : 0,
     walSize: walStat?.isFile() ? walStat.size : 0,
     artifacts,
+  };
+}
+
+/**
+ * Discover OpenCode SQLite database (`~/.local/share/opencode/opencode.db`).
+ */
+export function discoverOpenCode({ homeDir = os.homedir() } = {}) {
+  const ocDir = path.join(homeDir, ".local", "share", "opencode");
+  const dbFile = path.join(ocDir, "opencode.db");
+  const walFile = path.join(ocDir, "opencode.db-wal");
+  const dbStat = existsSync(dbFile) ? statSync(dbFile) : null;
+  const walStat = existsSync(walFile) ? statSync(walFile) : null;
+  return {
+    dbFile: dbStat?.isFile() ? dbFile : null,
+    dbMtimeMs: dbStat?.mtimeMs ?? 0,
+    dbSize: dbStat?.size ?? 0,
+    walMtimeMs: walStat?.isFile() ? walStat.mtimeMs : 0,
+    walSize: walStat?.isFile() ? walStat.size : 0,
   };
 }
 
@@ -472,11 +513,26 @@ export function summarizeTranscript(item, text) {
   let piCacheWrite = 0;
   let piCost = 0;
   let piErrors = 0;
+  let museTurns = 0;
+  let museIn = 0;
+  let museOut = 0;
+  let museCacheRead = 0;
+  let museCacheWrite = 0;
+  let museErrors = 0;
   const toolEvents = [];
+
+  const toMs = (raw) => {
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+      if (raw > 1e14) return Math.floor(raw / 1000);
+      if (raw > 1e11) return raw;
+      return raw * 1000;
+    }
+    return Date.parse(raw);
+  };
 
   const trackTs = (raw) => {
     if (!raw) return;
-    const ms = Date.parse(raw);
+    const ms = toMs(raw);
     if (!Number.isFinite(ms)) return;
     const iso = new Date(ms).toISOString();
     if (!firstTs || ms < Date.parse(firstTs)) firstTs = iso;
@@ -491,10 +547,17 @@ export function summarizeTranscript(item, text) {
     } catch {
       continue;
     }
-    trackTs(e.timestamp ?? e.created_at);
+    trackTs(e.timestamp ?? e.created_at ?? e.recorded_at);
 
     if (!cwd && typeof e.cwd === "string") cwd = e.cwd;
     if (!cwd && typeof e.payload?.cwd === "string") cwd = e.payload.cwd;
+    if (
+      !cwd &&
+      e.payload_type === "runtime.session.metadata" &&
+      typeof e.payload?.record?.workspace_root === "string"
+    ) {
+      cwd = e.payload.record.workspace_root;
+    }
     if (!sessionId && typeof e.sessionId === "string") sessionId = e.sessionId;
     if (!sessionId && e.type === "session" && typeof e.id === "string") {
       sessionId = e.id;
@@ -505,6 +568,87 @@ export function summarizeTranscript(item, text) {
       typeof e.payload?.id === "string"
     ) {
       sessionId = e.payload.id;
+    }
+    if (
+      !sessionId &&
+      e.stream?.kind === "session" &&
+      typeof e.stream?.id === "string"
+    ) {
+      sessionId = e.stream.id;
+    }
+
+    if (
+      e.payload_type === "runtime.session.metadata" &&
+      e.payload?.record?.model_id
+    ) {
+      model = String(e.payload.record.model_id);
+    }
+    if (
+      e.payload_type === "run.model.configured" &&
+      e.payload?.record?.model_id
+    ) {
+      model = String(e.payload.record.model_id);
+    }
+    if (e.payload_type === "runtime.user_intent.accepted" && !inputPreview) {
+      const txt = extractTextFromContent(
+        e.payload?.model_messages?.[0]?.content,
+      );
+      if (txt) inputPreview = txt;
+    }
+    if (e.payload_type === "runtime.session" && e.payload?.event) {
+      const ev = e.payload.event;
+      const evIso =
+        typeof e.recorded_at === "number" &&
+        Number.isFinite(toMs(e.recorded_at))
+          ? new Date(toMs(e.recorded_at)).toISOString()
+          : null;
+      if (
+        (ev.kind === "user_prompt_display" || ev.kind === "started") &&
+        typeof ev.prompt === "string" &&
+        ev.prompt &&
+        !inputPreview
+      ) {
+        inputPreview = ev.prompt;
+      }
+      if (
+        ev.kind === "assistant_message_committed" &&
+        typeof ev.text === "string" &&
+        ev.text
+      ) {
+        outputPreview = ev.text;
+      }
+      if (
+        ev.kind === "assistant_tool_calls_committed" &&
+        Array.isArray(ev.tool_calls)
+      ) {
+        for (const tc of ev.tool_calls) {
+          if (toolEvents.length >= DEFAULT_MAX_TOOL_SPANS) break;
+          toolEvents.push({
+            name: tc.name || "tool",
+            brief: clip(
+              typeof tc.args === "string"
+                ? tc.args
+                : JSON.stringify(tc.args ?? {}),
+              240,
+            ),
+            ts: evIso,
+          });
+        }
+      }
+      if (ev.kind === "model_completed") {
+        museTurns++;
+        if (ev.model) model = String(ev.model);
+        const u = ev.usage;
+        if (u && typeof u === "object") {
+          museIn += u.input_tokens ?? 0;
+          museOut += u.output_tokens ?? 0;
+          museCacheRead += u.cache_read_tokens ?? u.cached_tokens ?? 0;
+          museCacheWrite += u.cache_write_tokens ?? 0;
+        }
+      }
+      if (ev.kind === "failed" || ev.kind === "model_failure_terminal_intent") {
+        museErrors++;
+      }
     }
 
     if (e.type === "model_change" && e.modelId) {
@@ -647,16 +791,17 @@ export function summarizeTranscript(item, text) {
     parsed.repo !== path.basename(item.absPath).replace(/\.jsonl$/, "")
       ? parsed.repo
       : inferRepoFromCwd(cwd, item.relPath);
-  const inputTokens = parsed.in || piIn;
-  const outputTokens = parsed.out || piOut;
-  const cacheReadTokens = parsed.cacheRead || piCacheRead;
-  const cacheWriteTokens = parsed.cacheWrite || piCacheWrite;
+  const inputTokens = parsed.in || piIn || museIn;
+  const outputTokens = parsed.out || piOut || museOut;
+  const cacheReadTokens = parsed.cacheRead || piCacheRead || museCacheRead;
+  const cacheWriteTokens = parsed.cacheWrite || piCacheWrite || museCacheWrite;
   const totalTokens =
     inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens;
   const cost =
     parsed.cost > 0 ? parsed.cost : piCost > 0 ? piCost : parsed.estCost;
-  const turns = parsed.turns || piTurns || (toolEvents.length > 0 ? 1 : 0);
-  const errors = parsed.errors || piErrors;
+  const turns =
+    parsed.turns || piTurns || museTurns || (toolEvents.length > 0 ? 1 : 0);
+  const errors = parsed.errors || piErrors || museErrors;
   const fallbackIso = new Date(item.mtimeMs || Date.now()).toISOString();
   const startIso = firstTs || fallbackIso;
   const endIso =
@@ -674,8 +819,11 @@ export function summarizeTranscript(item, text) {
       sessionId ||
       (item.source === "agy-brain"
         ? item.relPath.split("/")[0] || deterministicUuid(item.relPath)
-        : path.basename(item.relPath, ".jsonl") ||
-          deterministicUuid(item.relPath)),
+        : item.source === "muse"
+          ? path.basename(path.dirname(item.relPath)) ||
+            deterministicUuid(item.relPath)
+          : path.basename(item.relPath, ".jsonl") ||
+            deterministicUuid(item.relPath)),
     model: model || "unknown",
     startIso,
     endIso,
@@ -903,7 +1051,7 @@ export async function pruneLocalFiles(
   let skippedUnverified = 0;
 
   for (const item of items) {
-    if (item.extra) continue;
+    if (item.extra || item.noPrune) continue;
     if (item.mtimeMs >= cutoffMs) continue;
     const entry = stateFiles[item.absPath];
     if (!entry?.r2Key || (entry.sha256 && entry.r2Sha256 !== entry.sha256)) {
@@ -938,6 +1086,9 @@ function loadState(statePath) {
       files: {},
       artifacts: {},
       runtimeDb: null,
+      opencodeDb: null,
+      opencodeLangfuseDb: null,
+      opencodeSessions: {},
       lastRun: null,
     };
   }
@@ -952,6 +1103,12 @@ function loadState(statePath) {
           ? parsed.artifacts
           : {},
       runtimeDb: parsed.runtimeDb ?? null,
+      opencodeDb: parsed.opencodeDb ?? null,
+      opencodeLangfuseDb: parsed.opencodeLangfuseDb ?? null,
+      opencodeSessions:
+        parsed.opencodeSessions && typeof parsed.opencodeSessions === "object"
+          ? parsed.opencodeSessions
+          : {},
       lastRun: parsed.lastRun ?? null,
     };
   } catch {
@@ -960,6 +1117,9 @@ function loadState(statePath) {
       files: {},
       artifacts: {},
       runtimeDb: null,
+      opencodeDb: null,
+      opencodeLangfuseDb: null,
+      opencodeSessions: {},
       lastRun: null,
     };
   }
@@ -1437,6 +1597,256 @@ export async function runTraceSync({
           errors.push(`event-runtime artifact ${art.sha256}: ${err.message}`);
         }
       });
+    }
+
+    // OpenCode SQLite snapshot (WAL-safe R2 backup + per-session Langfuse sync)
+    const oc = discoverOpenCode({ homeDir });
+    if (oc.dbFile) {
+      const ocStampChanged = (st) =>
+        !st ||
+        st.mtimeMs !== oc.dbMtimeMs ||
+        st.size !== oc.dbSize ||
+        (st.walMtimeMs ?? 0) !== oc.walMtimeMs ||
+        (st.walSize ?? 0) !== oc.walSize;
+      const needsOcR2 =
+        !langfuseOnly &&
+        Boolean(s3Client) &&
+        (force || !state.opencodeDb?.r2Key || ocStampChanged(state.opencodeDb));
+      const needsOcLangfuse =
+        !r2Only &&
+        Boolean(config.langfuse.url) &&
+        (force || ocStampChanged(state.opencodeLangfuseDb));
+
+      if (needsOcR2 || needsOcLangfuse) {
+        const tmpDir = mkdtempSync(
+          path.join(os.tmpdir(), "factory-opencode-sync-"),
+        );
+        const tmpDb = path.join(tmpDir, "opencode.db");
+        let sqliteDb = null;
+        try {
+          if (!dryRun) {
+            backupDatabase(oc.dbFile, tmpDb);
+          }
+
+          if (needsOcR2 && !dryRun) {
+            const dbGz = Bun.gzipSync(readFileSync(tmpDb));
+            const day = new Date(nowMs).toISOString().slice(0, 10);
+            const dbKey = `raw/${config.host}/${config.user}/opencode/${day}/opencode.db.gz`;
+            await writeS3WithRetry(s3Client, dbKey, dbGz, {
+              type: "application/gzip",
+            });
+            state.opencodeDb = {
+              mtimeMs: oc.dbMtimeMs,
+              size: oc.dbSize,
+              walMtimeMs: oc.walMtimeMs,
+              walSize: oc.walSize,
+              r2Key: dbKey,
+              bytesCompressed: dbGz.byteLength,
+              uploadedAt: new Date(nowMs).toISOString(),
+            };
+            rawUploaded++;
+            bumpHarness("opencode", {
+              files: 1,
+              bytesRaw: oc.dbSize,
+              bytesCompressed: dbGz.byteLength,
+              rawUploaded: 1,
+            });
+          } else if (needsOcR2 && dryRun) {
+            rawUploaded++;
+            bumpHarness("opencode", {
+              files: 1,
+              bytesRaw: oc.dbSize,
+              rawUploaded: 1,
+            });
+          }
+
+          if (needsOcLangfuse) {
+            sqliteDb = new Database(dryRun ? oc.dbFile : tmpDb, {
+              readonly: true,
+            });
+            const tryJson = (raw) => {
+              if (!raw || typeof raw !== "string") return null;
+              try {
+                return JSON.parse(raw);
+              } catch {
+                return null;
+              }
+            };
+            const sessions = sqliteDb
+              .prepare(
+                "SELECT id, directory, title, model, cost, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, time_created, time_updated FROM session ORDER BY time_created ASC",
+              )
+              .all();
+            const pendingOcSessions = sessions.filter(
+              (s) => force || state.opencodeSessions[s.id] !== s.time_updated,
+            );
+            const msgStmt = sqliteDb.prepare(
+              "SELECT id, data, time_created FROM message WHERE session_id = ? ORDER BY time_created ASC",
+            );
+            const partStmt = sqliteDb.prepare(
+              "SELECT id, message_id, data, time_created FROM part WHERE session_id = ? ORDER BY time_created ASC",
+            );
+            const ocEvents = [];
+            const pushedIds = [];
+
+            for (const s of pendingOcSessions) {
+              const msgs = msgStmt.all(s.id);
+              const parts = partStmt.all(s.id);
+              let ocModel = "unknown";
+              const mJson = tryJson(s.model);
+              if (mJson?.id) ocModel = String(mJson.id);
+              else if (mJson?.modelID) ocModel = String(mJson.modelID);
+              else if (typeof s.model === "string" && s.model)
+                ocModel = s.model;
+
+              let assistantTurns = 0;
+              let inputPreview = "";
+              let outputPreview = "";
+              let toolErrors = 0;
+              const toolEvents = [];
+              const msgRoles = new Map();
+
+              for (const m of msgs) {
+                const d = tryJson(m.data);
+                if (!d) continue;
+                msgRoles.set(m.id, d.role || "");
+                if (d.role === "assistant") {
+                  assistantTurns++;
+                  const mm = d.modelID || d.model?.modelID || d.model?.id;
+                  if (mm) ocModel = String(mm);
+                }
+              }
+
+              for (const p of parts) {
+                const d = tryJson(p.data);
+                if (!d) continue;
+                const role = msgRoles.get(p.message_id) || "";
+                const ts = p.time_created
+                  ? new Date(p.time_created).toISOString()
+                  : null;
+                if (d.type === "text" && typeof d.text === "string" && d.text) {
+                  if (role === "user") {
+                    if (!inputPreview) inputPreview = d.text;
+                  } else if (role === "assistant") {
+                    outputPreview = d.text;
+                  } else {
+                    if (!inputPreview) inputPreview = d.text;
+                    outputPreview = d.text;
+                  }
+                } else if (
+                  d.type === "tool" &&
+                  toolEvents.length < DEFAULT_MAX_TOOL_SPANS
+                ) {
+                  if (d.state?.status === "error") toolErrors++;
+                  toolEvents.push({
+                    name: d.tool || "tool",
+                    brief: clip(JSON.stringify(d.state?.input ?? {}), 240),
+                    ts,
+                  });
+                }
+              }
+
+              const startIso = new Date(s.time_created || nowMs).toISOString();
+              const endIso = new Date(
+                s.time_updated || s.time_created || nowMs,
+              ).toISOString();
+              const inputTokens = Number(s.tokens_input) || 0;
+              const outputTokens = Number(s.tokens_output) || 0;
+              const cacheReadTokens = Number(s.tokens_cache_read) || 0;
+              const cacheWriteTokens = Number(s.tokens_cache_write) || 0;
+              const summaryObj = {
+                harness: "opencode",
+                repo: inferRepoFromCwd(s.directory, s.id),
+                ticket: null,
+                stage: null,
+                sessionId: s.id,
+                model: ocModel,
+                startIso,
+                endIso,
+                turns: assistantTurns || (toolEvents.length > 0 ? 1 : 0),
+                tools: toolEvents.length,
+                errors: toolErrors,
+                inputTokens,
+                outputTokens,
+                cacheReadTokens,
+                cacheWriteTokens,
+                totalTokens:
+                  inputTokens +
+                  outputTokens +
+                  cacheReadTokens +
+                  cacheWriteTokens,
+                cost: Number((Number(s.cost) || 0).toFixed(6)),
+                inputPreview: clip(inputPreview || s.title || ""),
+                outputPreview: clip(outputPreview),
+                toolEvents,
+              };
+              const itemLike = {
+                source: "opencode",
+                harness: "opencode",
+                project: "employees",
+                userId: config.user,
+                relPath: s.id,
+              };
+              const sha = createHash("sha256")
+                .update(`${s.id}:${s.time_updated}`)
+                .digest("hex");
+              ocEvents.push(
+                ...buildLangfuseBatch(itemLike, summaryObj, {
+                  host: config.host,
+                  defaultUser: config.user,
+                  sha256: sha,
+                }),
+              );
+              pushedIds.push({ id: s.id, timeUpdated: s.time_updated });
+            }
+
+            if (ocEvents.length > 0) {
+              const creds = config.langfuse.projects.employees;
+              if (creds?.publicKey && creds?.secretKey) {
+                if (!dryRun) {
+                  await pushToLangfuse(
+                    {
+                      url: config.langfuse.url,
+                      publicKey: creds.publicKey,
+                      secretKey: creds.secretKey,
+                    },
+                    ocEvents,
+                    { fetchFn },
+                  );
+                }
+                for (const p of pushedIds) {
+                  state.opencodeSessions[p.id] = p.timeUpdated;
+                  langfusePushed++;
+                  bumpHarness("opencode", { tracesPushed: 1 });
+                }
+              }
+            }
+            if (!dryRun) {
+              state.opencodeLangfuseDb = {
+                mtimeMs: oc.dbMtimeMs,
+                size: oc.dbSize,
+                walMtimeMs: oc.walMtimeMs,
+                walSize: oc.walSize,
+                syncedAt: new Date(nowMs).toISOString(),
+              };
+            }
+          }
+        } catch (err) {
+          errorCount++;
+          bumpHarness("opencode", { errors: 1 });
+          errors.push(`opencode sync: ${err.message}`);
+        } finally {
+          if (sqliteDb) {
+            try {
+              sqliteDb.close();
+            } catch {
+              // ignore close failure
+            }
+          }
+          if (existsSync(tmpDir))
+            rmSync(tmpDir, { recursive: true, force: true });
+        }
+      }
     }
 
     let pruneResult = { prunedFiles: 0, prunedBytes: 0, skippedUnverified: 0 };
