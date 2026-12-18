@@ -82,6 +82,15 @@ export function matchingTicketSections(description = "", matchesHeading) {
  * use `effectiveOwnedPaths`, which turns that into "collides with
  * everything" rather than "not dispatchable".
  */
+const BROAD_SCOPE_LINE_RE =
+  /^(?:[-*]\s+)?(?:\*\*)?(?:Broad\s+scope|Exclusive\s+scope|Scope\s+rationale)(?:\*\*)?\s*:?\s*(?:\*\*)?\s*:?\s*(.+)$/i;
+
+const BROAD_SCOPE_VALUE_RE =
+  /^(repo(?:sitory)?[- ]exclusive|scope[- ]exclusive|exclusive)(?:\s*(?:—|–|-|:)\s*(.+))?$/i;
+
+const BROAD_SCOPE_PLACEHOLDER_RE =
+  /^(?:tbd|todo|none|n\/a|broad|wide|needed|required|yes)\.?$/i;
+
 export function parseOwnedPaths(description = "") {
   const sections = matchingTicketSections(description, (heading) =>
     /\bOwned Paths\b/i.test(heading),
@@ -110,6 +119,7 @@ export function parseOwnedPaths(description = "") {
       out.push(line);
       continue;
     }
+    if (BROAD_SCOPE_LINE_RE.test(line)) continue;
     if (/^[-*]\s+/.test(line)) {
       out.push(line.replace(/^[-*]\s*/, ""));
       continue;
@@ -119,6 +129,19 @@ export function parseOwnedPaths(description = "") {
 
   return (
     out
+      .flatMap((line) => {
+        // Handle comma-separated backticked paths like "`src/a.ts`, `src/b.ts`"
+        const backticked = [...line.matchAll(/`([^`]+)`/g)].map((m) =>
+          m[1].trim(),
+        );
+        if (backticked.length >= 2) return backticked;
+        // Handle a single backticked path followed by inline prose ("`src/a.ts` — fix bug")
+        const leadingBacktick = line.match(
+          /^`([^`]+)`(?:\s*(?:—|–|-|:|\([^()]*\)).*)?$/,
+        );
+        if (leadingBacktick) return [leadingBacktick[1].trim()];
+        return [line];
+      })
       .map((s) => s.replace(/`/g, "").replace(/[,;]$/, "").trim())
       // Tickets routinely annotate a path with its change kind — "(new)",
       // "(modified)", "(deleted)" — right after the backtick. Left in place that
@@ -144,52 +167,753 @@ export function parseOwnedPaths(description = "") {
 /**
  * Owned Paths for collision/dispatch purposes.
  *
- * A ticket whose Owned Paths section is missing or fails to parse used to be
- * permanently undispatchable — `parseOwnedPaths` returning [] read as "not
- * agent-ready" to every caller, so a ticket with a real spec but a parse miss
- * (an unusual format, a typo in the heading) sat in Todo forever, silently,
- * until stuck.mjs's "unparseable owned paths" report caught it. That's a
- * human-in-the-loop requirement for what should be a self-healing case.
- *
- * Empty now means "unknown scope", which collision-wise is the maximal glob:
- * the ticket is still dispatchable, but only when nothing else is in flight,
- * and nothing else can start while it's running. Same bias as globsOverlap —
- * a false "collides with everything" costs one serialized ticket; a false
- * "collides with nothing" risks two agents editing the same file.
+ * When a ticket has no parseable Owned Paths (e.g. legacy tickets or non-code
+ * `None in this repo` tickets), returns `[]` rather than the whole-repo `**`
+ * sentinel so unparseable tickets do not silently lock the entire repository
+ * and serialize unrelated parallel work (GH-2492). Callers that require parsed
+ * Owned Paths (such as `label-guard` and `planner`) check `parseOwnedPaths`
+ * directly.
  */
 export function effectiveOwnedPaths(description = "") {
-  const own = parseOwnedPaths(description);
-  return own.length ? own : ["**"];
+  return parseOwnedPaths(description);
 }
 
 /**
- * Extract the ticket's Verification Command (WM-718) from a Linear issue
- * description: the section headed `Verification Command` (or `Verification`,
- * levels 2-4), read as either a fenced ``` block, a single line wrapped in
- * backticks, or — failing both — the first bare non-prose line. Multi-line
- * fenced blocks are joined with ` && ` (comment lines dropped, backslash
- * continuations rejoined) so "all of these must pass" is what actually runs.
- * Returns null when the section is missing or holds nothing runnable; the
- * worker's handoff gate then falls back to the repo's `verify:` command and,
- * absent both, refuses the handoff (fail-closed).
+ * Return true when an Owned Paths entry is overly broad for parallel dispatch
+ * (a glob wildcard or bare directory), unless explicitly allowlisted by repo
+ * closure policy (e.g. `dist/**`, `plugins/core/**`).
+ */
+export function isBroadOwnedPath(pattern, { allowGlobs = [] } = {}) {
+  const clean = String(pattern ?? "")
+    .trim()
+    .replace(/^\.\//, "");
+  if (!clean) return false;
+  const normalizedAllow = new Set(
+    allowGlobs.map((g) => String(g).trim().replace(/^\.\//, "")),
+  );
+  if (normalizedAllow.has(clean)) return false;
+  if (isMatchEverythingGlob(clean)) return true;
+  if (/[*?[\]{}]/.test(clean)) return true;
+  if (clean.endsWith("/")) return true;
+  const base = path.posix.basename(clean);
+  // Bare directory with no file extension (except well-known extensionless root files)
+  const KNOWN_EXTENSIONLESS = new Set([
+    "Dockerfile",
+    "Makefile",
+    "Procfile",
+    "Jenkinsfile",
+    "LICENSE",
+    "NOTICE",
+    "README",
+  ]);
+  if (!base.includes(".") && !KNOWN_EXTENSIONLESS.has(base)) return true;
+  return false;
+}
+
+/** Return overly broad Owned Paths entries in a ticket description. */
+export function broadOwnedPaths(description = "", opts = {}) {
+  return parseOwnedPaths(description).filter((p) => isBroadOwnedPath(p, opts));
+}
+
+/**
+ * Parse an explicit broad-scope declaration inside `## Owned Paths` (or an
+ * explicit `## Broad Scope` section):
+ *   - **Broad scope:** exclusive — <rationale>
+ *   - **Broad scope:** repo-exclusive — <rationale>
+ */
+export function parseBroadOwnedPathsDeclaration(description = "") {
+  const sections = matchingTicketSections(
+    description,
+    (heading) =>
+      /\bOwned\s+Paths\b/i.test(heading) || /\bBroad\s+Scope\b/i.test(heading),
+  );
+  let declared = false;
+  let lastDiagnostic = null;
+
+  for (const section of sections) {
+    let inFence = false;
+    for (const raw of String(section.body ?? "").split("\n")) {
+      if (/^\s*```/.test(raw)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const line = raw.trim();
+      if (!line) continue;
+      const match = BROAD_SCOPE_LINE_RE.exec(line);
+      if (!match) continue;
+      declared = true;
+      const rest = (match[1] ?? "").trim();
+      const valMatch = BROAD_SCOPE_VALUE_RE.exec(rest);
+      if (!valMatch) {
+        lastDiagnostic =
+          "Broad scope declaration must specify `exclusive` or `repo-exclusive` followed by a rationale (e.g. `- **Broad scope:** exclusive — <why broad scope is required>`)";
+        continue;
+      }
+      const rawMode = valMatch[1].toLowerCase();
+      const mode = rawMode.startsWith("repo") ? "repo-exclusive" : "exclusive";
+      const rationale = (valMatch[2] ?? "").trim();
+      if (
+        !rationale ||
+        rationale.length < 6 ||
+        BROAD_SCOPE_PLACEHOLDER_RE.test(rationale)
+      ) {
+        lastDiagnostic = `Broad scope (${mode}) requires a concrete rationale explaining why narrower file-level paths are not feasible`;
+        continue;
+      }
+      return {
+        declared: true,
+        valid: true,
+        mode,
+        rationale,
+        diagnostic: null,
+      };
+    }
+  }
+
+  return {
+    declared,
+    valid: false,
+    mode: null,
+    rationale: null,
+    diagnostic: lastDiagnostic,
+  };
+}
+
+/**
+ * Classify a ticket's Owned Paths scope into four distinct states:
+ * - `missing_or_malformed`: no parseable Owned Paths (distinct from broad scope)
+ * - `narrow`: concrete file paths (or repo closure-allowlisted globs) only
+ * - `broad_explained`: broad path(s) paired with an explicit valid Broad scope
+ *   declaration (`exclusive` for the declared scope, or `repo-exclusive` for
+ *   the entire repository)
+ * - `broad_unexplained`: broad path(s) without a valid Broad scope declaration
+ */
+export function analyzeOwnedPathsScope(
+  description = "",
+  { allowGlobs = [] } = {},
+) {
+  const paths = parseOwnedPaths(description);
+  const declaration = parseBroadOwnedPathsDeclaration(description);
+  if (!paths.length) {
+    return {
+      kind: "missing_or_malformed",
+      paths: [],
+      broadPaths: [],
+      declaration,
+      exclusiveMode: null,
+      collisionPaths: [],
+      rationale: null,
+    };
+  }
+  const broadPaths = paths.filter((p) => isBroadOwnedPath(p, { allowGlobs }));
+  if (!broadPaths.length) {
+    return {
+      kind: "narrow",
+      paths,
+      broadPaths: [],
+      declaration,
+      exclusiveMode: null,
+      collisionPaths: paths,
+      rationale: null,
+    };
+  }
+  if (declaration.valid) {
+    const exclusiveMode = declaration.mode;
+    return {
+      kind: "broad_explained",
+      paths,
+      broadPaths,
+      declaration,
+      exclusiveMode,
+      collisionPaths: exclusiveMode === "repo-exclusive" ? ["**"] : paths,
+      rationale: declaration.rationale,
+    };
+  }
+  return {
+    kind: "broad_unexplained",
+    paths,
+    broadPaths,
+    declaration,
+    exclusiveMode: null,
+    collisionPaths: paths,
+    rationale: null,
+  };
+}
+
+/**
+ * Return the collision lock scope for a ticket: `["**"]` for an explicitly
+ * explained `repo-exclusive` broad scope, parsed paths for narrow or
+ * scope-exclusive tickets, and `[]` for missing/malformed Owned Paths.
+ */
+export function effectiveCollisionPaths(description = "", opts = {}) {
+  return analyzeOwnedPathsScope(description, opts).collisionPaths;
+}
+
+/** Count `## Owned Paths` headings when duplicated (> 1), else 0. */
+export function duplicateOwnedPathsSections(description = "") {
+  const count = matchingTicketSections(description, (heading) =>
+    /\bOwned Paths\b/i.test(heading),
+  ).length;
+  return count > 1 ? count : 0;
+}
+
+/**
+ * Summarize lock contention between running (`inProgress`) and `ready` tickets.
+ * Returns blockers sorted by how many ready tickets they collide with, keeping
+ * explained exclusive/repo-exclusive locks distinct from unexplained broad
+ * paths and missing/malformed Owned Paths.
+ */
+export function ownedPathsContention(
+  inProgress = [],
+  ready = [],
+  { allowGlobs = [] } = {},
+) {
+  const analyze = (t, state) => {
+    const scope = analyzeOwnedPathsScope(t.description ?? "", { allowGlobs });
+    return {
+      identifier: t.identifier,
+      title: t.title ?? "",
+      state,
+      scope,
+      paths: scope.collisionPaths,
+    };
+  };
+
+  const active = [
+    ...inProgress.map((t) => analyze(t, "in_progress")),
+    ...ready.map((t) => analyze(t, "ready")),
+  ].filter((t) => t.paths.length > 0);
+
+  const readyAnalyzed = ready.map((t) => analyze(t, "ready"));
+
+  const blockers = [];
+  for (const holder of active) {
+    const colliding = [];
+    for (const target of readyAnalyzed) {
+      if (target.identifier === holder.identifier) continue;
+      const holderRepoExclusive =
+        holder.scope.exclusiveMode === "repo-exclusive";
+      const targetRepoExclusive =
+        target.scope.exclusiveMode === "repo-exclusive";
+      const collides =
+        holderRepoExclusive ||
+        targetRepoExclusive ||
+        (target.paths.length > 0 && pathsCollide(holder.paths, target.paths));
+      if (collides) {
+        colliding.push(target.identifier);
+      }
+    }
+    if (colliding.length) {
+      blockers.push({
+        identifier: holder.identifier,
+        state: holder.state,
+        scopeKind: holder.scope.kind,
+        exclusiveMode: holder.scope.exclusiveMode,
+        broadExplained: holder.scope.kind === "broad_explained",
+        rationale: holder.scope.rationale,
+        broadPaths: holder.scope.broadPaths,
+        collidesWith: colliding,
+      });
+    }
+  }
+  blockers.sort((a, b) => b.collidesWith.length - a.collidesWith.length);
+  return blockers;
+}
+
+const VERIFICATION_COMMAND_HEADING_RE =
+  /^(?:\d+[.)]\s+)?Verification(?:\s+Command)?\s*:?\s*$/i;
+const MANUAL_VERIFICATION_HEADING_RE =
+  /^(?:\d+[.)]\s+)?Manual\s+Verification\s*:?\s*$/i;
+const EVIDENCE_REQUIRED_HEADING_RE = /\bevidence\b.*\b(required|line)\b/i;
+
+export const MANUAL_VERIFICATION_REQUIRED_FIELDS = Object.freeze([
+  "Setup",
+  "Steps",
+  "Pass criteria",
+  "Evidence",
+]);
+
+const GENERIC_COMMAND_SEGMENT_RE =
+  /^(?:git\s+diff\s+--check(?:\s+\S+)*|git\s+diff\s+--stat(?:\s+\S+)*|git\s+status(?:\s+--short)?|:)$/i;
+
+const VAGUE_MANUAL_RE =
+  /^(?:verify|test|check|validate|qa|inspect|eyeball)(?:\s+it)?(?:\s+manually|\s+in\s+(?:the\s+)?browser|\s+locally)?\.?$|^manual(?:\s+(?:qa|check|verification|testing|test))?\.?$|^(?:tbd|todo|none|n\/a)\.?$/i;
+
+const EMBEDDED_COMMAND_RE =
+  /^(?:(?:[A-Z_][A-Z0-9_]*=\S+\s+)*(?:cd\s+\S+\s*&&\s*)?(?:bun|npm|npx|pnpm|yarn|pytest|uv\s+run|cargo|go\s+test|vitest|playwright|jest|eslint|tsc|bash|sh|python3?|node|make|factory|\.\/\S+)\b.+)$/i;
+
+const MANUAL_FIELD_ALIASES = [
+  {
+    key: "setup",
+    label: "Setup",
+    re: /^(?:setup(?:\s*[/&]\s*(?:environment|test\s+data))?|environment(?:\s*[/&]\s*test\s+data)?|preconditions?)$/i,
+  },
+  {
+    key: "steps",
+    label: "Steps",
+    re: /^(?:steps?|reproducible\s+steps?|procedure|walkthrough)$/i,
+  },
+  {
+    key: "passCriteria",
+    label: "Pass criteria",
+    re: /^(?:pass\s+criteria|observable\s+pass\s+criteria|expected(?:\s+(?:result|behavior|outcome))?)$/i,
+  },
+  {
+    key: "evidence",
+    label: "Evidence",
+    re: /^(?:evidence(?:\s+(?:to\s+(?:record|attach)|required))?|artifacts?)$/i,
+  },
+  {
+    key: "performer",
+    label: "Performer",
+    re: /^(?:performer|owner|reviewer|assigned\s+lane|verified\s+by)$/i,
+  },
+  {
+    key: "unavailableDependency",
+    label: "Unavailable dependency",
+    re: /^(?:unavailable(?:\s+dependency)?|blocked\s+on|human\s+dependency|external\s+dependency)$/i,
+  },
+  {
+    key: "dependency",
+    label: "Dependency",
+    re: /^(?:dependenc(?:y|ies)|requires?)$/i,
+  },
+];
+
+const UNAVAILABLE_DEPENDENCY_HINT_RE =
+  /\b(?:unavailable|not\s+available|no\s+access|missing\s+(?:credentials?|device|access|environment)|human[-\s]only|requires?\s+(?:a\s+)?(?:physical\s+device|human\s+(?:decision|approval|sign-?off)|production\s+credentials?)|cannot\s+be\s+performed\s+by\s+(?:an?\s+)?agent)\b/i;
+
+const PLACEHOLDER_VALUE_RE =
+  /^(?:tbd|todo|none|n\/a|verify\s+manually|manual\s+(?:qa|check|verification)|-\s*)\.?$/i;
+
+function isGenericOrVagueCommand(command) {
+  const normalized = normalizeCommandLine(command);
+  if (!normalized) return true;
+  if (VAGUE_MANUAL_RE.test(normalized)) return true;
+  const segments = normalized
+    .split(/\s*&&\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!segments.length) return true;
+  return segments.every(
+    (seg) => GENERIC_COMMAND_SEGMENT_RE.test(seg) || VAGUE_MANUAL_RE.test(seg),
+  );
+}
+
+function isVagueProseBody(sectionBody) {
+  const lines = String(sectionBody ?? "")
+    .split("\n")
+    .map((l) => l.trim().replace(/^[-*]\s+/, ""))
+    .filter(Boolean);
+  if (!lines.length) return false;
+  return lines.some(
+    (line) =>
+      VAGUE_MANUAL_RE.test(line) ||
+      /\b(?:verify|check|test)\s+manually\b/i.test(line) ||
+      /\bmanual\s+(?:qa|verification|check)\b/i.test(line),
+  );
+}
+
+function matchManualFieldLabel(rawLabel) {
+  const cleaned = String(rawLabel ?? "")
+    .replace(/^\*\*|\*\*$/g, "")
+    .replace(/^`|`$/g, "")
+    .replace(/:$/, "")
+    .trim();
+  for (const alias of MANUAL_FIELD_ALIASES) {
+    if (alias.re.test(cleaned)) return alias;
+  }
+  return null;
+}
+
+function parseManualVerificationSections(sections) {
+  if (!sections.length) return null;
+  const fields = {
+    setup: null,
+    steps: null,
+    passCriteria: null,
+    evidence: null,
+  };
+  let performer = null;
+  let unavailableDependency = null;
+
+  const appendField = (key, value) => {
+    const trimmed = String(value ?? "").trim();
+    if (!trimmed) return;
+    if (key === "performer") {
+      performer = performer ? `${performer}; ${trimmed}` : trimmed;
+      return;
+    }
+    if (key === "unavailableDependency") {
+      if (!/^(?:none|n\/a|no)\.?$/i.test(trimmed)) {
+        unavailableDependency = unavailableDependency
+          ? `${unavailableDependency}; ${trimmed}`
+          : trimmed;
+      }
+      return;
+    }
+    if (key === "dependency") {
+      if (UNAVAILABLE_DEPENDENCY_HINT_RE.test(trimmed)) {
+        unavailableDependency = unavailableDependency
+          ? `${unavailableDependency}; ${trimmed}`
+          : trimmed;
+      }
+      return;
+    }
+    fields[key] = fields[key] ? `${fields[key]}\n${trimmed}` : trimmed;
+  };
+
+  for (const section of sections) {
+    let activeKey = null;
+    for (const raw of String(section.body ?? "").split("\n")) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+
+      const labelMatch =
+        /^(?:[-*]\s+)?(?:\*\*([^*\n]+?):?\*\*\s*:?|`([^`\n]+?):?`\s*:?|([A-Za-z][A-Za-z0-9 /&_-]{1,36})\s*:)\s*(.*)$/.exec(
+          trimmed,
+        );
+      if (labelMatch) {
+        const rawLabel = labelMatch[1] ?? labelMatch[2] ?? labelMatch[3] ?? "";
+        const alias = matchManualFieldLabel(rawLabel);
+        if (alias) {
+          activeKey = alias.key;
+          const rest = (labelMatch[4] ?? "").trim();
+          if (rest) appendField(activeKey, rest);
+          continue;
+        }
+      }
+
+      if (activeKey) {
+        appendField(activeKey, trimmed);
+      }
+    }
+  }
+
+  if (
+    !unavailableDependency &&
+    ((fields.setup && UNAVAILABLE_DEPENDENCY_HINT_RE.test(fields.setup)) ||
+      (performer && UNAVAILABLE_DEPENDENCY_HINT_RE.test(performer)))
+  ) {
+    unavailableDependency =
+      (performer && UNAVAILABLE_DEPENDENCY_HINT_RE.test(performer)
+        ? performer
+        : fields.setup) ?? null;
+  }
+
+  const missingFields = [];
+  for (const required of [
+    { key: "setup", label: "Setup" },
+    { key: "steps", label: "Steps" },
+    { key: "passCriteria", label: "Pass criteria" },
+    { key: "evidence", label: "Evidence" },
+  ]) {
+    const val = fields[required.key];
+    if (!val || PLACEHOLDER_VALUE_RE.test(val.trim())) {
+      missingFields.push(required.label);
+    }
+  }
+
+  return {
+    present: true,
+    complete: missingFields.length === 0,
+    fields,
+    missingFields,
+    performer,
+    unavailableDependency,
+  };
+}
+
+function findEmbeddedCommandsOutsideVerification(description = "") {
+  const embedded = [];
+  const seen = new Set();
+  const sections = ticketSections(description);
+
+  for (const section of sections) {
+    const heading = section.heading.trim();
+    if (
+      VERIFICATION_COMMAND_HEADING_RE.test(heading) ||
+      MANUAL_VERIFICATION_HEADING_RE.test(heading) ||
+      EVIDENCE_REQUIRED_HEADING_RE.test(heading) ||
+      /\bOwned\s+Paths\b/i.test(heading)
+    ) {
+      continue;
+    }
+
+    const body = String(section.body ?? "");
+    const lines = body.split("\n");
+    let inFence = false;
+    let fenceLines = [];
+
+    const record = (candidate) => {
+      const normalized = normalizeCommandLine(candidate);
+      if (
+        !normalized ||
+        !EMBEDDED_COMMAND_RE.test(normalized) ||
+        isGenericOrVagueCommand(normalized)
+      ) {
+        return;
+      }
+      const key = `${heading}::${normalized}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      embedded.push({ heading, command: normalized });
+    };
+
+    for (const raw of lines) {
+      if (/^\s*```/.test(raw)) {
+        if (inFence) {
+          const joined = joinCommandLines(fenceLines);
+          if (joined) record(joined);
+          fenceLines = [];
+          inFence = false;
+        } else {
+          inFence = true;
+          fenceLines = [];
+        }
+        continue;
+      }
+      if (inFence) {
+        fenceLines.push(raw);
+        continue;
+      }
+      const tickMatches = raw.matchAll(/`([^`\n]+)`/g);
+      for (const m of tickMatches) {
+        record(m[1]);
+      }
+    }
+  }
+
+  return embedded;
+}
+
+/**
+ * Shared verification readiness contract used by ready-ticket templates,
+ * promotion validation (`label-guard.mjs`, `tools/ticket.mjs`), and
+ * dispatch/handoff preflight (`worker.mjs`, `verify.mjs`).
  *
- * Duplicate headings follow the same union rule as {@link parseOwnedPaths}:
- * each block's command is read, duplicates are dropped, and the distinct
- * commands are joined with ` && ` in document order — "all of these must
- * pass". A single heading behaves exactly as before.
+ * Supports:
+ * - Targeted runnable command under `## Verification Command` / `## Verification`
+ *   (optionally paired with `## Manual Verification` for explicit manual QA)
+ * - Structured `## Manual Verification` (Setup, Steps, Pass criteria, Evidence)
+ *   as a first-class route when no meaningful command exists
+ * - Legacy non-code `## Evidence Required` / `## Evidence line`
+ *
+ * Returns distinct actionable diagnostics for absent verification, commands
+ * embedded outside a supported verification section, generic/vague substitutes,
+ * incomplete manual verification sections, and unavailable manual dependencies.
+ */
+export function parseVerificationSpec(description = "") {
+  const commandSections = matchingTicketSections(description, (heading) =>
+    VERIFICATION_COMMAND_HEADING_RE.test(heading.trim()),
+  );
+  const manualSections = matchingTicketSections(description, (heading) =>
+    MANUAL_VERIFICATION_HEADING_RE.test(heading.trim()),
+  );
+  const evidenceSections = matchingTicketSections(description, (heading) =>
+    EVIDENCE_REQUIRED_HEADING_RE.test(heading.trim()),
+  );
+
+  const manual = parseManualVerificationSections(manualSections);
+
+  const validCommands = [];
+  let genericOrVagueCandidate = null;
+  let sawNonEmptyCommandSection = false;
+
+  for (const section of commandSections) {
+    if (section.body.trim().length > 0) sawNonEmptyCommandSection = true;
+    const rawCommand = parseVerificationSection(section.body);
+    if (rawCommand) {
+      if (isGenericOrVagueCommand(rawCommand)) {
+        if (!genericOrVagueCandidate) genericOrVagueCandidate = rawCommand;
+      } else if (!validCommands.includes(rawCommand)) {
+        validCommands.push(rawCommand);
+      }
+    } else if (isVagueProseBody(section.body)) {
+      if (!genericOrVagueCandidate) {
+        genericOrVagueCandidate = section.body
+          .trim()
+          .split("\n")[0]
+          .trim()
+          .slice(0, 80);
+      }
+    }
+  }
+
+  const command =
+    validCommands.length === 0
+      ? null
+      : validCommands.length === 1
+        ? validCommands[0]
+        : validCommands.join(" && ");
+
+  if (command) {
+    return {
+      ok: true,
+      mode: "command",
+      status: "ok",
+      command,
+      manual,
+      embeddedCommands: [],
+      diagnostic: null,
+    };
+  }
+
+  if (manual) {
+    if (manual.unavailableDependency) {
+      return {
+        ok: false,
+        mode: null,
+        status: "manual_dependency_unavailable",
+        command: null,
+        manual,
+        embeddedCommands: [],
+        diagnostic: `Manual Verification requires unavailable dependency: ${manual.unavailableDependency}`,
+      };
+    }
+    if (!manual.complete) {
+      return {
+        ok: false,
+        mode: null,
+        status: "incomplete_manual_verification",
+        command: null,
+        manual,
+        embeddedCommands: [],
+        diagnostic: `Incomplete Manual Verification — missing required field(s): ${manual.missingFields.join(", ")} (required: ${MANUAL_VERIFICATION_REQUIRED_FIELDS.join(", ")})`,
+      };
+    }
+    return {
+      ok: true,
+      mode: "manual",
+      status: "ok",
+      command: null,
+      manual,
+      embeddedCommands: [],
+      diagnostic: null,
+    };
+  }
+
+  const hasValidEvidence = evidenceSections.some(
+    (s) => s.body.trim().length > 0 && !isVagueProseBody(s.body),
+  );
+  if (hasValidEvidence) {
+    return {
+      ok: true,
+      mode: "evidence",
+      status: "ok",
+      command: null,
+      manual: null,
+      embeddedCommands: [],
+      diagnostic: null,
+    };
+  }
+
+  const embeddedCommands = findEmbeddedCommandsOutsideVerification(description);
+
+  if (genericOrVagueCandidate) {
+    return {
+      ok: false,
+      mode: null,
+      status: "generic_or_vague_verification",
+      command: null,
+      manual: null,
+      embeddedCommands,
+      diagnostic: `Verification section uses a generic or vague substitute (${JSON.stringify(genericOrVagueCandidate)}) — provide a targeted runnable command under ## Verification Command or a structured ## Manual Verification section (${MANUAL_VERIFICATION_REQUIRED_FIELDS.join(", ")})`,
+    };
+  }
+
+  if (embeddedCommands.length > 0) {
+    const first = embeddedCommands[0];
+    return {
+      ok: false,
+      mode: null,
+      status: "embedded_outside_verification_section",
+      command: null,
+      manual: null,
+      embeddedCommands,
+      diagnostic: `Verification command is embedded outside a supported verification section (found in "${first.heading}": \`${first.command}\`) — validate it against the checkout and move it under ## Verification Command`,
+    };
+  }
+
+  const detail = sawNonEmptyCommandSection
+    ? "Verification Command section has no runnable command"
+    : "no Verification Command or structured Manual Verification section found";
+
+  return {
+    ok: false,
+    mode: null,
+    status: "missing_verification",
+    command: null,
+    manual: null,
+    embeddedCommands: [],
+    diagnostic: `Missing verification (${detail}) — add a targeted runnable command under ## Verification Command or a structured ## Manual Verification section (${MANUAL_VERIFICATION_REQUIRED_FIELDS.join(", ")})`,
+  };
+}
+
+/**
+ * Extract the ticket's Verification Command (WM-718) from a Linear/GitHub issue
+ * description via the shared {@link parseVerificationSpec} contract.
  */
 export function parseVerificationCommand(description = "") {
-  const sections = matchingTicketSections(description, (heading) =>
-    /^Verification(\s+Command)?\s*:?\s*$/i.test(heading.trim()),
-  );
-  if (!sections.length) return null;
-  const commands = [];
-  for (const section of sections) {
-    const command = parseVerificationSection(section.body);
-    if (command && !commands.includes(command)) commands.push(command);
+  const spec = parseVerificationSpec(description);
+  return spec.mode === "command" ? spec.command : null;
+}
+
+/**
+ * Parse a recorded manual verification outcome and evidence from a Handoff
+ * comment, PR body, or verification summary line:
+ *   `- Manual verification: pass — <evidence>`
+ *   `- Manual verification: fail — <evidence>`
+ *   `- Manual verification: blocked — <reason/dependency>`
+ */
+export function parseManualVerificationOutcome(text = "") {
+  const source = String(text ?? "");
+  const match =
+    /^[ \t]*(?:[-*]\s+)?(?:\*\*)?Manual\s+verification(?:\*\*)?\s*:\s*(pass|fail|blocked)\b(?:\s*(?:—|--|-|:)\s*(.+))?$/im.exec(
+      source,
+    );
+  if (!match) {
+    return { outcome: null, evidence: null };
   }
-  if (!commands.length) return null;
-  return commands.length === 1 ? commands[0] : commands.join(" && ");
+  const outcome = match[1].toLowerCase();
+  const evidence = (match[2] ?? "").trim() || null;
+  return { outcome, evidence };
+}
+
+const UNEXECUTABLE_COMMAND_RE =
+  /\b(?:command not found|not found|no such file or directory|cannot find module|script not found|missing script:|permission denied|enoent|eacces)\b/i;
+
+/**
+ * Distinguish a Verification Command that could not execute where verified
+ * (missing binary, exit 127/126, missing script or test path) from a genuine
+ * test assertion failure.
+ */
+export function diagnoseVerificationCommandExecution(observation) {
+  if (!observation || observation.passed) return null;
+  const exitCode = observation.exitCode;
+  const output = String(observation.output ?? observation.stderr ?? "");
+  const isUnexecutable =
+    exitCode === 127 ||
+    exitCode === 126 ||
+    observation.code === "ENOENT" ||
+    observation.code === "EACCES" ||
+    UNEXECUTABLE_COMMAND_RE.test(output);
+  if (!isUnexecutable) return null;
+  const excerpt =
+    output
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => l && UNEXECUTABLE_COMMAND_RE.test(l)) ??
+    output
+      .split("\n")
+      .map((l) => l.trim())
+      .find(Boolean) ??
+    `exit ${exitCode ?? "unknown"}`;
+  return {
+    code: "verification_command_unexecutable",
+    detail: `Verification Command could not execute where verified (${excerpt.slice(0, 180)})`,
+  };
 }
 
 function parseVerificationSection(sectionBody) {
@@ -863,9 +1587,38 @@ export function formatOwnedPathClosureGaps(gaps = []) {
  * `candidates` are queue-ordered (priority asc, createdAt asc); `inFlight` is
  * whatever is actually running at this instant — re-read at every claim, never
  * computed once per batch, because rolling dispatch changes it continuously.
+ *
+ * Honors explicit exclusive ownership:
+ * - A `repo-exclusive` ticket runs only when `inFlight` is empty, and while
+ *   running blocks all other candidates.
+ * - A scope-`exclusive` broad ticket collides with anything overlapping its
+ *   declared globs while allowing disjoint narrow tickets to run in parallel.
+ * - Missing/malformed `ownedPaths` stay empty (`[]`) and never silently lock
+ *   the repository.
  */
 export function nextDispatchable(candidates, inFlight) {
-  const scope = (t) => (t.ownedPaths?.length ? t.ownedPaths : ["**"]);
-  const busy = inFlight.flatMap(scope);
-  return candidates.find((t) => !pathsCollide(scope(t), busy));
+  const resolve = (t) => {
+    const analyzed =
+      typeof t.description === "string"
+        ? analyzeOwnedPathsScope(t.description)
+        : null;
+    const exclusiveMode =
+      t.exclusiveMode ?? t.broadScope?.mode ?? analyzed?.exclusiveMode ?? null;
+    const paths = t.ownedPaths?.length
+      ? exclusiveMode === "repo-exclusive"
+        ? ["**"]
+        : t.ownedPaths
+      : (analyzed?.collisionPaths ?? []);
+    return { paths, repoExclusive: exclusiveMode === "repo-exclusive" };
+  };
+
+  const inFlightInfo = inFlight.map(resolve);
+  if (inFlightInfo.some((i) => i.repoExclusive)) return undefined;
+  const busy = inFlightInfo.flatMap((i) => i.paths);
+
+  return candidates.find((t) => {
+    const info = resolve(t);
+    if (info.repoExclusive) return inFlight.length === 0;
+    return !pathsCollide(info.paths, busy);
+  });
 }

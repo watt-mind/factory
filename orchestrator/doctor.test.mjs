@@ -39,6 +39,7 @@ import {
   compareCliVersions,
   chainAutoApprovalPolicyDiagnostic,
   defaultControlApiProbe,
+  harnessBaselineDiagnostics,
   MIN_BUN_VERSION,
   MIN_GIT_VERSION,
   ossOnboardingDiagnostics,
@@ -47,6 +48,8 @@ import {
   repoSmokeDiagnostic,
   stackDaemonDiagnostics,
   factoryCommandLinkDiagnostic,
+  ZSH_SHELL_OPTIONS_FIX,
+  zshShellOptionsCheck,
 } from "./doctor.mjs";
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
@@ -411,6 +414,44 @@ describe("OSS onboarding diagnostics (WM-957)", () => {
     expect(diagnostics.find((d) => d.label === "worktree isolation")?.ok).toBe(
       "warn",
     );
+  });
+
+  test("checks runtime directory permissions: fails on 0755, passes on 0700 and missing (GH-957)", () => {
+    if (process.platform === "win32") return; // POSIX mode bits not enforced on win32
+    const root = mkdtempSync(path.join(tmpdir(), "doctor-perms-"));
+    try {
+      const missingDir = path.join(root, "not-yet-created");
+      const safeDir = path.join(root, "safe");
+      const unsafeDir = path.join(root, "unsafe");
+      mkdirSync(safeDir, { mode: 0o700 });
+      chmodSync(safeDir, 0o700);
+      mkdirSync(unsafeDir, { mode: 0o755 });
+      chmodSync(unsafeDir, 0o755);
+
+      const missingDiag = ossOnboardingDiagnostics({
+        run: () => ({ status: 1 }),
+        runtimeDirs: [missingDir],
+      }).find((d) => d.label === "runtime directory permissions");
+      expect(missingDiag).toMatchObject({
+        ok: true,
+        detail: "not yet initialized",
+      });
+
+      const safeDiag = ossOnboardingDiagnostics({
+        run: () => ({ status: 1 }),
+        runtimeDirs: [safeDir],
+      }).find((d) => d.label === "runtime directory permissions");
+      expect(safeDiag?.ok).toBe(true);
+
+      const unsafeDiag = ossOnboardingDiagnostics({
+        run: () => ({ status: 1 }),
+        runtimeDirs: [unsafeDir],
+      }).find((d) => d.label === "runtime directory permissions");
+      expect(unsafeDiag?.ok).toBe(false);
+      expect(unsafeDiag?.fix).toContain(`chmod 700 ${unsafeDir}`);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -1060,7 +1101,7 @@ describe("browserLaunchCheck", () => {
       env: {
         HOME: process.env.HOME,
         PATH: "/usr/bin:/bin",
-        CHROME_BIN: path.join(scratch(), "missing-chrome"),
+        CHROME_BIN: "",
       },
     });
     expect(r.status).toBe("skip");
@@ -1295,5 +1336,352 @@ describe("smokeCheck / repoSmokeDiagnostic (#2386)", () => {
       detail: "none",
       fix: "without one, Done means merged rather than running",
     });
+  });
+});
+
+describe("zshShellOptionsCheck (GH-2456)", () => {
+  test.each([
+    ["setopt NO_NOMATCH NO_EQUALS\n"],
+    ["unsetopt nomatch equals\n"],
+    ["setopt nonomatch\nunsetopt EQUALS\n"],
+    ["setopt No_NoMatch no_equals # inline comment\n"],
+    ["set -o nonomatch -o noequals\n"],
+    ["set +o nomatch +o equals\n"],
+  ])("passes when both options are enabled (%j)", (content) => {
+    const dir = scratch();
+    const zshenvPath = path.join(dir, ".zshenv");
+    writeFileSync(zshenvPath, content);
+    try {
+      expect(
+        zshShellOptionsCheck({
+          zshenvPath,
+          env: { SHELL: "/bin/zsh" },
+        }),
+      ).toEqual({
+        ok: true,
+        label: "zsh shell options (~/.zshenv)",
+        detail: "NO_NOMATCH and NO_EQUALS enabled in ~/.zshenv",
+        fix: null,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("warns naming both options when setopt line is commented out", () => {
+    const dir = scratch();
+    const zshenvPath = path.join(dir, ".zshenv");
+    writeFileSync(zshenvPath, "# setopt NO_NOMATCH NO_EQUALS\n");
+    try {
+      const result = zshShellOptionsCheck({
+        zshenvPath,
+        env: { SHELL: "/bin/zsh" },
+      });
+      expect(result).toEqual({
+        ok: "warn",
+        label: "zsh shell options (~/.zshenv)",
+        detail: "missing NO_NOMATCH, NO_EQUALS in ~/.zshenv",
+        fix: ZSH_SHELL_OPTIONS_FIX,
+      });
+      expect(result.fix).toBe('Add "setopt NO_NOMATCH NO_EQUALS" to ~/.zshenv');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("warns naming only the missing option when one is absent", () => {
+    const dir = scratch();
+    const zshenvPath = path.join(dir, ".zshenv");
+    try {
+      writeFileSync(zshenvPath, "setopt NO_NOMATCH\n");
+      expect(
+        zshShellOptionsCheck({ zshenvPath, env: { SHELL: "/bin/zsh" } }),
+      ).toEqual({
+        ok: "warn",
+        label: "zsh shell options (~/.zshenv)",
+        detail: "missing NO_EQUALS in ~/.zshenv",
+        fix: ZSH_SHELL_OPTIONS_FIX,
+      });
+
+      writeFileSync(zshenvPath, "unsetopt equals\n");
+      expect(
+        zshShellOptionsCheck({ zshenvPath, env: { SHELL: "/bin/zsh" } }),
+      ).toEqual({
+        ok: "warn",
+        label: "zsh shell options (~/.zshenv)",
+        detail: "missing NO_NOMATCH in ~/.zshenv",
+        fix: ZSH_SHELL_OPTIONS_FIX,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("warns on missing ~/.zshenv when $SHELL is zsh and skips cleanly for non-zsh", () => {
+    const dir = scratch();
+    const zshenvPath = path.join(dir, ".zshenv");
+    try {
+      expect(
+        zshShellOptionsCheck({
+          zshenvPath,
+          env: { SHELL: "/opt/homebrew/bin/zsh" },
+        }),
+      ).toEqual({
+        ok: "warn",
+        label: "zsh shell options (~/.zshenv)",
+        detail: `${zshenvPath} not found (missing NO_NOMATCH, NO_EQUALS)`,
+        fix: ZSH_SHELL_OPTIONS_FIX,
+      });
+
+      expect(
+        zshShellOptionsCheck({
+          zshenvPath,
+          env: { SHELL: "/bin/bash" },
+        }),
+      ).toEqual({
+        ok: "info",
+        label: "zsh shell options (~/.zshenv)",
+        detail: "skipped — $SHELL is /bin/bash and no ~/.zshenv found",
+        fix: null,
+      });
+
+      expect(
+        zshShellOptionsCheck({
+          zshenvPath,
+          env: {},
+        }),
+      ).toEqual({
+        ok: "info",
+        label: "zsh shell options (~/.zshenv)",
+        detail: "skipped — $SHELL is unset and no ~/.zshenv found",
+        fix: null,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("still inspects ~/.zshenv if it exists even when $SHELL is not zsh", () => {
+    const dir = scratch();
+    const zshenvPath = path.join(dir, ".zshenv");
+    writeFileSync(zshenvPath, "setopt NO_NOMATCH\n");
+    try {
+      expect(
+        zshShellOptionsCheck({
+          zshenvPath,
+          env: { SHELL: "/bin/bash" },
+        }),
+      ).toEqual({
+        ok: "warn",
+        label: "zsh shell options (~/.zshenv)",
+        detail: "missing NO_EQUALS in ~/.zshenv",
+        fix: ZSH_SHELL_OPTIONS_FIX,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("harness baseline diagnostics (#2515)", () => {
+  function seedCleanBaseline(home, platform, nowMs) {
+    mkdirSync(path.join(home, ".claude"), { recursive: true });
+    writeFileSync(
+      path.join(home, ".claude", "settings.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            { hooks: [{ type: "command", command: "factory guard-hook" }] },
+          ],
+        },
+      }),
+    );
+    mkdirSync(path.join(home, ".gemini", "config"), { recursive: true });
+    writeFileSync(
+      path.join(home, ".gemini", "config", "hooks.json"),
+      JSON.stringify({
+        "factory-guard": {
+          PreToolUse: [
+            {
+              hooks: [
+                {
+                  type: "command",
+                  command: "factory guard-hook --harness antigravity",
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    mkdirSync(path.join(home, ".codex"), { recursive: true });
+    writeFileSync(
+      path.join(home, ".codex", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              hooks: [
+                {
+                  type: "command",
+                  command: "factory guard-hook --harness codex",
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    const cfgPath = path.join(home, ".config", "factory", "trace-sync.env");
+    mkdirSync(path.dirname(cfgPath), { recursive: true });
+    writeFileSync(
+      cfgPath,
+      [
+        "TRACE_SYNC_R2_BUCKET=wm-session-traces",
+        "TRACE_SYNC_R2_ENDPOINT=https://r2.test",
+        "TRACE_SYNC_R2_ACCESS_KEY_ID=ak",
+        "TRACE_SYNC_R2_SECRET_ACCESS_KEY=sk",
+        "TRACE_SYNC_LANGFUSE_URL=https://langfuse.test",
+        "TRACE_SYNC_LANGFUSE_PUBLIC_KEY=pk",
+        "TRACE_SYNC_LANGFUSE_SECRET_KEY=sk",
+      ].join("\n"),
+    );
+    chmodSync(cfgPath, 0o600);
+
+    const unitPath =
+      platform === "darwin"
+        ? path.join(
+            home,
+            "Library",
+            "LaunchAgents",
+            "com.wattmind.factory-trace-sync.plist",
+          )
+        : path.join(
+            home,
+            ".config",
+            "systemd",
+            "user",
+            "factory-trace-sync.timer",
+          );
+    mkdirSync(path.dirname(unitPath), { recursive: true });
+    writeFileSync(unitPath, "unit");
+
+    const statePath = path.join(
+      home,
+      ".factory",
+      "state",
+      "trace-sync-state.json",
+    );
+    mkdirSync(path.dirname(statePath), { recursive: true });
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        lastRun: {
+          ok: true,
+          at: new Date(nowMs - 600_000).toISOString(),
+          filesDiscovered: 12,
+          errors: 0,
+        },
+      }),
+    );
+  }
+
+  test("passes when guard-hooks, 0600 config, schedule, and fresh state are present", () => {
+    const home = scratch();
+    const now = Date.parse("2026-12-06T12:00:00Z");
+    try {
+      seedCleanBaseline(home, "darwin", now);
+      const rows = harnessBaselineDiagnostics({
+        homeDir: home,
+        env: {},
+        platform: "darwin",
+        now,
+        installedHarnesses: new Set(["claude", "agy", "codex"]),
+        scheduleActive: true,
+      });
+      expect(rows.every((r) => r.ok === true)).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("flags missing guard-hook, insecure 0644 config, missing keys, inactive schedule, and stale sync", () => {
+    const home = scratch();
+    const now = Date.parse("2026-12-06T12:00:00Z");
+    try {
+      seedCleanBaseline(home, "linux", now);
+      // Break claude hook, chmod 0644, drop a required key, mark schedule inactive, make state 30h old
+      writeFileSync(path.join(home, ".claude", "settings.json"), "{}");
+      const cfgPath = path.join(home, ".config", "factory", "trace-sync.env");
+      writeFileSync(cfgPath, "TRACE_SYNC_R2_BUCKET=wm-session-traces\n");
+      chmodSync(cfgPath, 0o644);
+      writeFileSync(
+        path.join(home, ".factory", "state", "trace-sync-state.json"),
+        JSON.stringify({
+          lastRun: {
+            ok: false,
+            at: new Date(now - 30 * 3_600_000).toISOString(),
+            errors: 2,
+          },
+        }),
+      );
+
+      const rows = harnessBaselineDiagnostics({
+        homeDir: home,
+        env: {},
+        platform: "linux",
+        now,
+        installedHarnesses: new Set(["claude", "codex"]),
+        scheduleActive: false,
+      });
+      const byLabel = Object.fromEntries(rows.map((r) => [r.label, r]));
+      expect(byLabel["harness guard-hook: claude"].ok).toBe(false);
+      expect(byLabel["harness guard-hook: antigravity"].ok).toBe("info");
+      expect(byLabel["harness guard-hook: codex"].ok).toBe(true);
+      expect(byLabel["trace-sync config permissions"].ok).toBe(false);
+      expect(byLabel["trace-sync required keys"].ok).toBe(false);
+      expect(byLabel["trace-sync schedule"].ok).toBe(false);
+      expect(byLabel["trace-sync freshness"].ok).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects 0000 trace-sync.env, fails closed without run probe, and runs --harnesses CLI without repos.yaml", () => {
+    const home = scratch();
+    const now = Date.parse("2026-12-06T12:00:00Z");
+    try {
+      seedCleanBaseline(home, "darwin", now);
+      const cfgPath = path.join(home, ".config", "factory", "trace-sync.env");
+      chmodSync(cfgPath, 0o000);
+      const rows = harnessBaselineDiagnostics({
+        homeDir: home,
+        platform: "darwin",
+        now: () => now,
+        installedHarnesses: new Set(["claude"]),
+      });
+      const byLabel = Object.fromEntries(rows.map((r) => [r.label, r]));
+      expect(byLabel["trace-sync config permissions"].ok).toBe(false);
+      expect(byLabel["trace-sync schedule"].ok).toBe(false);
+
+      // CLI --harnesses runs without config/repos.yaml
+      chmodSync(cfgPath, 0o600);
+      const cliMissing = Bun.spawnSync({
+        cmd: [process.execPath, path.join(HERE, "doctor.mjs"), "--harnesses"],
+        cwd: home,
+        env: { ...process.env, HOME: home, PATH: "/usr/bin:/bin" },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      // schedule probe fails when no launchctl entry exists -> exit 1 cleanly (not ENOENT)
+      expect(cliMissing.exitCode).toBe(1);
+      expect(new TextDecoder().decode(cliMissing.stderr)).not.toContain(
+        "ENOENT",
+      );
+    } finally {
+      chmodSync(path.join(home, ".config", "factory", "trace-sync.env"), 0o600);
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

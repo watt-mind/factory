@@ -82,6 +82,7 @@ import {
   effectiveOwnedPaths,
   parseOwnedPaths,
   parseVerificationCommand,
+  parseVerificationSpec,
 } from "../../orchestrator/owned-paths.mjs";
 import { HEARTBEAT_STALE_MS, satisfiesPlacement } from "./workers.mjs";
 import {
@@ -3350,10 +3351,21 @@ export function ticketHandoffContext(
       }
     }
     const parsed = parseOwnedPaths(description);
+    const verificationSpec = parseVerificationSpec(description);
     return {
       ok: true,
       handoff: {
-        verificationCommand: parseVerificationCommand(description),
+        verificationCommand:
+          verificationSpec.mode === "command"
+            ? verificationSpec.command
+            : parseVerificationCommand(description),
+        verificationSpec: {
+          ok: verificationSpec.ok,
+          mode: verificationSpec.mode,
+          status: verificationSpec.status,
+          diagnostic: verificationSpec.diagnostic,
+          manual: verificationSpec.manual,
+        },
         ownedPaths: effectiveOwnedPaths(description),
         ownedPathsParsed: parsed.length > 0,
         descriptionHash,

@@ -12,10 +12,13 @@
  */
 import { test, expect } from "bun:test";
 import {
+  backlogReviewReceiptGuard,
   demote,
   fetchReadyIssues,
+  ownedPathsBreadthGaps,
   ownedPathsClosureGuard,
   readyPinGuard,
+  stripInvalidBacklogReviewed,
   main,
   templateGaps,
 } from "./label-guard.mjs";
@@ -208,7 +211,7 @@ test("Owned Paths explicitly declared not-applicable for a non-code deploy ticke
     "None in-repo — this ticket only closes the two named GitHub PRs and records the decision.",
   ];
   for (const body of variants) {
-    const desc = `## Owned Paths\n\n${body}\n\n## Verification Command\n\nSome evidence.`;
+    const desc = `## Owned Paths\n\n${body}\n\n## Evidence Required\n\nDokploy deploy log and live healthcheck URL.`;
     expect(templateGaps(desc), body).toEqual([]);
   }
 });
@@ -323,4 +326,209 @@ test("detects missing Verification Command even with level 3 numbered Owned Path
 
 - \`orchestrator/owned-paths.mjs\``;
   expect(templateGaps(desc)).toEqual(["Verification Command"]);
+});
+
+test("backlogReviewReceiptGuard classifies valid, missing, invalid, and unreadable receipts", async () => {
+  const valid = await backlogReviewReceiptGuard(
+    { identifier: "CLNT-101", description: "" },
+    async () => [
+      {
+        createdAt: "2026-11-29T10:00:00Z",
+        body: `## Backlog Review Receipt
+- Disposition: monitor
+- Evidence: zero recurrences since PR #412
+- Review again when: >= 2 Sentry events in 7d
+- Reviewed at: 2026-11-29 (dba83ec0)`,
+      },
+    ],
+  );
+  expect(valid.status).toBe("valid");
+
+  const missing = await backlogReviewReceiptGuard(
+    { identifier: "CLNT-102", description: "" },
+    async () => [{ body: "looks fine" }],
+  );
+  expect(missing.status).toBe("missing");
+
+  const unreadable = await backlogReviewReceiptGuard(
+    { identifier: "CLNT-103", description: "" },
+    async () => {
+      throw new Error("tracker timeout");
+    },
+  );
+  expect(unreadable.status).toBe("unreadable");
+});
+
+test("stripInvalidBacklogReviewed removes backlog-reviewed with comment without touching Todo/ai:agent-ready", async () => {
+  const calls = [];
+  const fakeCp = {
+    async updateLabels(id, change) {
+      calls.push(["updateLabels", id, change]);
+    },
+    async comment(id, body) {
+      calls.push(["comment", id, body]);
+    },
+  };
+  await stripInvalidBacklogReviewed(
+    { identifier: "CLNT-200", title: "Bare label" },
+    { name: "legalease" },
+    {
+      status: "missing",
+      missingFields: ["Disposition", "Evidence", "Review again when"],
+      invalidDisposition: null,
+    },
+    true,
+    () => fakeCp,
+  );
+  expect(calls.length).toBe(2);
+  expect(calls[0]).toEqual([
+    "updateLabels",
+    "CLNT-200",
+    { remove: ["backlog-reviewed"] },
+  ]);
+  expect(calls[1][0]).toBe("comment");
+  expect(calls[1][2]).toContain("Labels alone never hide tickets");
+  expect(calls[1][2]).toContain("Dispatch eligibility");
+});
+
+test("main --apply strips invalid backlog-reviewed labels while preserving valid receipts", async () => {
+  const removed = [];
+  const commented = [];
+  const fakeCp = {
+    async listDispatchable() {
+      return [];
+    },
+    async listTickets() {
+      return [
+        {
+          identifier: "CLNT-301",
+          title: "Valid receipt",
+          description: "",
+          labels: [{ name: "backlog-reviewed" }],
+        },
+        {
+          identifier: "CLNT-302",
+          title: "Missing receipt",
+          description: "",
+          labels: [{ name: "backlog-reviewed" }],
+        },
+      ];
+    },
+    async listComments(id) {
+      if (id === "CLNT-301") {
+        return [
+          {
+            createdAt: "2026-11-29T10:00:00Z",
+            body: `## Backlog Review Receipt
+- Disposition: monitor
+- Evidence: verified on origin/develop
+- Review again when: recurrence reported`,
+          },
+        ];
+      }
+      return [];
+    },
+    async updateLabels(id, change) {
+      removed.push([id, change]);
+    },
+    async comment(id, body) {
+      commented.push([id, body]);
+    },
+  };
+
+  await main(["--repo", "legalease", "--apply"], {
+    resolveControlPlane: () => fakeCp,
+    resolveRepos: () => [
+      {
+        name: "legalease",
+        team: "CLNT",
+        project: "Legalease",
+        path: "/tmp/legalease",
+      },
+    ],
+  });
+
+  expect(removed).toEqual([["CLNT-302", { remove: ["backlog-reviewed"] }]]);
+  expect(commented.length).toBe(1);
+  expect(commented[0][0]).toBe("CLNT-302");
+});
+
+test("ownedPathsBreadthGaps flags globs, bare directories, and duplicate headings while honoring closure allowlist (GH-2492)", () => {
+  const repo = {
+    ownedPathsPolicy: {
+      direct: [
+        { source: "shared/**", requires: ["dist/**", "plugins/core/**"] },
+      ],
+    },
+  };
+  const clean = `## Owned Paths\n- \`shared/commands/factory-sweep.md\`\n- \`dist/**\`\n- \`plugins/core/**\``;
+  expect(ownedPathsBreadthGaps(clean, repo)).toEqual([]);
+
+  const broadAndDup = `## Owned Paths\n- \`src/**\`\n- \`backend/services\`\n\n## Owned Paths\n- \`src/a.ts\``;
+  const gaps = ownedPathsBreadthGaps(broadAndDup, repo);
+  expect(gaps).toHaveLength(2);
+  expect(gaps[0]).toContain("src/**");
+  expect(gaps[0]).toContain("backend/services");
+  expect(gaps[1]).toContain("Duplicate Owned Paths headings");
+});
+
+test("templateGaps aligns with parseVerificationSpec for embedded commands, generic/vague substitutes, and structured manual verification (GH-2500)", () => {
+  const embedded = `## Owned Paths\n- \`src/a.ts\`\n\n## Acceptance Criteria\n- [ ] Passes \`bun test src/a.test.ts\``;
+  const embeddedGaps = templateGaps(embedded);
+  expect(embeddedGaps).toHaveLength(1);
+  expect(embeddedGaps[0]).toContain(
+    "embedded outside a supported verification section",
+  );
+
+  const vague = `## Owned Paths\n- \`src/a.ts\`\n\n## Verification Command\nVerify manually.`;
+  expect(templateGaps(vague)[0]).toContain("generic or vague substitute");
+
+  const generic = `## Owned Paths\n- \`src/a.ts\`\n\n## Verification Command\n\`git diff --check\``;
+  expect(templateGaps(generic)[0]).toContain("generic or vague substitute");
+
+  const validManual = `## Owned Paths\n- \`src/styles.css\`\n\n## Manual Verification\n- **Setup:** Local dev server on 390px mobile viewport.\n- **Steps:** Open /settings and scroll.\n- **Pass criteria:** No horizontal overflow.\n- **Evidence:** Screenshot attached to PR.`;
+  expect(templateGaps(validManual)).toEqual([]);
+
+  const incompleteManual = `## Owned Paths\n- \`src/styles.css\`\n\n## Manual Verification\n- **Setup:** Local dev server.`;
+  expect(templateGaps(incompleteManual)[0]).toContain(
+    "Incomplete Manual Verification",
+  );
+});
+
+test("ownedPathsBreadthGaps allows explicitly explained broad scope while keeping unexplained broad and missing/malformed distinct (GH-2502)", () => {
+  const explainedExclusive = `## Owned Paths
+- \`legalease/main/templates/**\`
+- **Broad scope:** exclusive — template-wide accessibility update across all case pages
+
+## Verification Command
+\`pytest legalease/main/tests/test_templates.py\``;
+  expect(ownedPathsBreadthGaps(explainedExclusive)).toEqual([]);
+  expect(templateGaps(explainedExclusive)).toEqual([]);
+
+  const explainedRepoExclusive = `## Owned Paths
+- \`**\`
+- **Broad scope:** repo-exclusive — repo-wide formatter upgrade touching all modules
+
+## Verification Command
+\`bun run format:check && bun run lint\``;
+  expect(ownedPathsBreadthGaps(explainedRepoExclusive)).toEqual([]);
+  expect(templateGaps(explainedRepoExclusive)).toEqual([]);
+
+  const unexplainedBroad = `## Owned Paths
+- \`legalease/main/templates/**\`
+
+## Verification Command
+\`pytest legalease/main/tests/test_templates.py\``;
+  const unexplainedGaps = ownedPathsBreadthGaps(unexplainedBroad);
+  expect(unexplainedGaps).toHaveLength(1);
+  expect(unexplainedGaps[0]).toContain("Broad scope:");
+
+  // Missing/malformed Owned Paths stays distinct in templateGaps, not breadthGaps
+  const missingOwned = `## Problem & Context
+Missing owned paths.
+
+## Verification Command
+\`bun test orchestrator/owned-paths.test.mjs\``;
+  expect(ownedPathsBreadthGaps(missingOwned)).toEqual([]);
+  expect(templateGaps(missingOwned)).toEqual(["Owned Paths"]);
 });

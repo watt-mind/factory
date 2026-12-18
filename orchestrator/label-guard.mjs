@@ -27,7 +27,15 @@ import { loadControlPlane } from "../lib/control-plane/index.mjs";
 import { loadRepos } from "../event-runtime/lib/repos.mjs";
 import { readyPinStatus } from "../lib/queue-summary.mjs";
 import {
+  BACKLOG_REVIEW_LABEL,
+  hasBacklogReviewedLabel,
+  latestBacklogReviewReceipt,
+} from "../lib/backlog-review-receipt.mjs";
+import {
+  analyzeOwnedPathsScope,
+  duplicateOwnedPathsSections,
   parseOwnedPaths,
+  parseVerificationSpec,
   ticketSections,
   ownedPathsClosureGaps,
   readPinManifestRequirements,
@@ -85,22 +93,72 @@ export function templateGaps(description = "") {
   if (!parseOwnedPaths(description).length && !ownedNA)
     gaps.push("Owned Paths");
 
-  // "Evidence Required" / "Evidence line" is the accepted non-code substitute
-  // for a Verification Command (linear.md §5's non-code-work exception).
-  // Requires more than the bare word "evidence" -- a bug ticket's
-  // "## Production evidence" (proof the bug is real) is not a verification
-  // method and must not satisfy this.
-  const verified = secs.some((s) => {
-    return (
-      (/\bverification\s+command\b/i.test(s.heading) ||
-        /\bevidence\b.*\b(required|line)\b/i.test(s.heading)) &&
-      // ticketSections leaves bodies untrimmed; a heading followed only by
-      // blank lines is still a gap.
-      s.body.trim().length > 0
+  // Verification uses the same shared parser/contract as promotion validation
+  // and dispatch/handoff preflight (`parseVerificationSpec`), so a ticket
+  // cannot pass label-guard and then fail dispatch for an unparseable,
+  // embedded, generic, or incomplete verification section.
+  const verificationSpec = parseVerificationSpec(description);
+  if (!verificationSpec.ok) {
+    gaps.push(
+      verificationSpec.status === "missing_verification"
+        ? "Verification Command"
+        : `Verification Command: ${verificationSpec.diagnostic}`,
     );
-  });
-  if (!verified) gaps.push("Verification Command");
+  }
 
+  return gaps;
+}
+
+/**
+ * Return the structured verification readiness finding for a ticket
+ * description, or null when the verification contract is satisfied.
+ */
+export function verificationReadinessGap(description = "") {
+  const spec = parseVerificationSpec(description);
+  if (spec.ok) return null;
+  return { status: spec.status, diagnostic: spec.diagnostic, spec };
+}
+
+/**
+ * Extract allowlisted closure globs (e.g. `dist/**`, `plugins/core/**`) from a
+ * repo's `ownedPathsPolicy` so legitimate generated-tree closures are not
+ * flagged as overly broad.
+ */
+export function repoClosureAllowGlobs(repo) {
+  const direct = repo?.ownedPathsPolicy?.direct;
+  if (!Array.isArray(direct)) return [];
+  return direct.flatMap((rule) =>
+    Array.isArray(rule?.requires) ? rule.requires : [],
+  );
+}
+
+/**
+ * Flag unexplained broad Owned Paths entries (globs/directories outside repo
+ * closure allowlist) and duplicate `## Owned Paths` headings (which union old
+ * broad globs when respec'd via append).
+ *
+ * Tickets with an explicitly explained broad scope (`- **Broad scope:**
+ * exclusive | repo-exclusive — <rationale>`) are NOT blocked by width alone;
+ * dispatch enforces exclusive ownership over that scope or repository instead.
+ * Missing/malformed Owned Paths remain distinct and are handled by `templateGaps`.
+ */
+export function ownedPathsBreadthGaps(description = "", repo = null) {
+  const gaps = [];
+  const scope = analyzeOwnedPathsScope(description, {
+    allowGlobs: repoClosureAllowGlobs(repo),
+  });
+  if (scope.kind === "broad_unexplained") {
+    const detail = scope.declaration.diagnostic
+      ? `${scope.declaration.diagnostic}; paths: ${scope.broadPaths.join(", ")}`
+      : `Broad Owned Paths without explicit exclusive rationale — narrow to concrete files or declare \`- **Broad scope:** exclusive | repo-exclusive — <rationale>\`: ${scope.broadPaths.join(", ")}`;
+    gaps.push(detail);
+  }
+  const dupCount = duplicateOwnedPathsSections(description);
+  if (dupCount) {
+    gaps.push(
+      `Duplicate Owned Paths headings (${dupCount} blocks are unioned — consolidate with \`factory ticket detail --replace\`)`,
+    );
+  }
   return gaps;
 }
 
@@ -171,6 +229,64 @@ export async function readyPinGuard(issue, listComments) {
   } catch {
     return "unreadable";
   }
+}
+
+/**
+ * Verify that a `backlog-reviewed` ticket carries a valid newest
+ * `## Backlog Review Receipt` block. Fails closed to `unreadable` on tracker
+ * comment read errors so outages never strip valid labels.
+ */
+export async function backlogReviewReceiptGuard(issue, listComments) {
+  try {
+    const comments = await listComments(issue.identifier);
+    return latestBacklogReviewReceipt(comments, issue.description ?? "");
+  } catch {
+    return {
+      status: "unreadable",
+      receipt: null,
+      missingFields: [],
+      invalidDisposition: null,
+      source: null,
+    };
+  }
+}
+
+/**
+ * Strip `backlog-reviewed` when no valid `## Backlog Review Receipt` exists.
+ * Dispatch eligibility (`Todo` / `ai:agent-ready`) is left strictly untouched.
+ */
+export async function stripInvalidBacklogReviewed(
+  issue,
+  repo,
+  finding,
+  apply,
+  resolveControlPlane = loadControlPlane,
+) {
+  if (!apply) return;
+
+  const reasons = [];
+  if (finding?.missingFields?.length) {
+    reasons.push(`missing field(s): ${finding.missingFields.join(", ")}`);
+  }
+  if (finding?.invalidDisposition) {
+    reasons.push(
+      `invalid Disposition "${finding.invalidDisposition}" (expected: confirmed | monitor | blocked | retired)`,
+    );
+  }
+  const detail = reasons.length
+    ? reasons.join("; ")
+    : "no valid `## Backlog Review Receipt` block found";
+
+  const body =
+    `**Removed \`${BACKLOG_REVIEW_LABEL}\` by the mechanical receipt guard.**\n\n` +
+    `Labels alone never hide tickets: this issue carried \`${BACKLOG_REVIEW_LABEL}\`, ` +
+    `but its latest backlog review receipt is invalid (${detail}).\n\n` +
+    `Dispatch eligibility (\`Todo\` / \`ai:agent-ready\`) was left unchanged. ` +
+    `Post a valid \`## Backlog Review Receipt\` block before re-adding \`${BACKLOG_REVIEW_LABEL}\`.`;
+
+  const cp = resolveControlPlane({ repoName: repo.name });
+  await cp.updateLabels(issue.identifier, { remove: [BACKLOG_REVIEW_LABEL] });
+  await cp.comment(issue.identifier, body);
 }
 
 export async function demote(
@@ -252,6 +368,9 @@ export async function main(
       await Promise.all(
         issues.map(async (issue) => {
           const gapNames = [...templateGaps(issue.description ?? "")];
+          gapNames.push(
+            ...ownedPathsBreadthGaps(issue.description ?? "", repo),
+          );
           const closure = ownedPathsClosureGuard(
             issue.description ?? "",
             repo,
@@ -277,32 +396,97 @@ export async function main(
       `${repo.name}  ${repo.team} / ${repo.project}  --  ${issues.length} ai:agent-ready ticket(s), ${bad.length} guard finding(s)`,
     );
 
-    if (!bad.length) continue;
-    violations += bad.length;
+    if (bad.length) {
+      violations += bad.length;
 
-    for (const { issue, gaps, pinStatus } of bad) {
-      console.log(
-        `  ${issue.identifier.padEnd(10)} ${issue.title.slice(0, 60)}`,
-      );
-      for (const g of gaps) console.log(`      missing: ${g}`);
-      if (pinStatus === "stale")
-        console.log("      stale: Ready Pin (body changed after promotion)");
-      // A comment feed that could not be read is neither fresh nor stale;
-      // say so rather than silently passing the ticket as clean.
-      if (pinStatus === "unreadable")
+      for (const { issue, gaps, pinStatus } of bad) {
         console.log(
-          "      unreadable: Ready Pin (comment feed could not be read; re-run)",
+          `  ${issue.identifier.padEnd(10)} ${issue.title.slice(0, 60)}`,
         );
+        for (const g of gaps) console.log(`      missing: ${g}`);
+        if (pinStatus === "stale")
+          console.log("      stale: Ready Pin (body changed after promotion)");
+        // A comment feed that could not be read is neither fresh nor stale;
+        // say so rather than silently passing the ticket as clean.
+        if (pinStatus === "unreadable")
+          console.log(
+            "      unreadable: Ready Pin (comment feed could not be read; re-run)",
+          );
 
-      // `--apply` retains its existing structural-template demotion behavior,
-      // but a stale pin is reported only. Re-stamping it automatically would
-      // erase the approval-boundary signal the pin was introduced to keep.
-      if (args.apply && gaps.length) {
-        try {
-          await demote(issue, repo, gaps, true, resolveControlPlane);
-          console.log(`      -> demoted to Triage, ai:agent-ready removed`);
-        } catch (err) {
-          console.log(`      ! failed: ${err.message || err}`);
+        // `--apply` retains its existing structural-template demotion behavior,
+        // but a stale pin is reported only. Re-stamping it automatically would
+        // erase the approval-boundary signal the pin was introduced to keep.
+        if (args.apply && gaps.length) {
+          try {
+            await demote(issue, repo, gaps, true, resolveControlPlane);
+            console.log(`      -> demoted to Triage, ai:agent-ready removed`);
+          } catch (err) {
+            console.log(`      ! failed: ${err.message || err}`);
+          }
+        }
+      }
+    }
+
+    // Mechanical backlog-review receipt guard: labels alone never hide tickets.
+    if (typeof controlPlane.listTickets === "function") {
+      const openTickets = await controlPlane.listTickets({
+        team: repo.team,
+        project: repo.project,
+      });
+      const labeled = openTickets.filter((t) =>
+        hasBacklogReviewedLabel(t.labels),
+      );
+      const badReceipts = (
+        await Promise.all(
+          labeled.map(async (issue) => ({
+            issue,
+            finding: await backlogReviewReceiptGuard(
+              issue,
+              controlPlane.listComments.bind(controlPlane),
+            ),
+          })),
+        )
+      ).filter(({ finding }) => finding.status !== "valid");
+
+      if (badReceipts.length) {
+        violations += badReceipts.length;
+        console.log(
+          `${repo.name}  ${repo.team} / ${repo.project}  --  ${labeled.length} ${BACKLOG_REVIEW_LABEL} ticket(s), ${badReceipts.length} receipt finding(s)`,
+        );
+        for (const { issue, finding } of badReceipts) {
+          console.log(
+            `  ${issue.identifier.padEnd(10)} ${issue.title.slice(0, 60)}`,
+          );
+          if (finding.status === "unreadable") {
+            console.log(
+              "      unreadable: Backlog Review Receipt (comment feed could not be read; re-run)",
+            );
+            continue;
+          }
+          if (finding.missingFields.length) {
+            console.log(
+              `      missing receipt field(s): ${finding.missingFields.join(", ")}`,
+            );
+          }
+          if (finding.invalidDisposition) {
+            console.log(
+              `      invalid receipt Disposition: ${finding.invalidDisposition}`,
+            );
+          }
+          if (args.apply) {
+            try {
+              await stripInvalidBacklogReviewed(
+                issue,
+                repo,
+                finding,
+                true,
+                resolveControlPlane,
+              );
+              console.log(`      -> removed ${BACKLOG_REVIEW_LABEL}`);
+            } catch (err) {
+              console.log(`      ! failed: ${err.message || err}`);
+            }
+          }
         }
       }
     }

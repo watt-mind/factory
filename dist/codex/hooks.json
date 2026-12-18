@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "factory guard-hook --harness codex",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

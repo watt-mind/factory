@@ -10,6 +10,26 @@ Target open tickets **not currently live**: `Backlog`, `Triage`, and `Todo` (inc
 
 **Skip, always:** anything `In Progress`, `In Review`, or carrying `ai:blocked` — those are live claims or holds owned by other stages, not this one's to touch.
 
+## Backlog review receipts
+
+A valid backlog review receipt uses the canonical `## Backlog Review Receipt` block with a closed `Disposition` (`confirmed` | `monitor` | `blocked` | `retired`), non-empty `Evidence`, and an observable `Review again when` trigger (plus `Reviewed at: <YYYY-MM-DD> (<origin/base short SHA>)` when written so later sweeps can check `git log <sha>..origin/<base>`). When a ticket carries multiple receipts, the **newest receipt governs**:
+
+```md
+## Backlog Review Receipt
+
+- Disposition: confirmed | monitor | blocked | retired
+- Evidence: <commit/PR/log/doc citation>
+- Review again when: <observable trigger>
+- Reviewed at: <YYYY-MM-DD> (<origin/base short SHA>)
+```
+
+- **Routine sweeps skip `backlog-reviewed` issues with a valid newest receipt** unless:
+  1. its `Review again when` trigger has fired,
+  2. new evidence on `origin/<base>` or the tracker invalidates the recorded `Disposition`, or
+  3. the operator explicitly named the issue in `$ARGUMENTS`.
+- **Labels alone never hide tickets.** A `backlog-reviewed` label without a valid `## Backlog Review Receipt` (missing `Disposition`, `Evidence`, or `Review again when`, or using an unknown disposition) is not skipped — examine it normally (and `factory label-guard --apply` strips invalid `backlog-reviewed` labels mechanically).
+- **Dispatch eligibility stays independent.** A backlog review receipt or label never grants or blocks dispatch eligibility (`Todo` + `ai:agent-ready` + unassigned).
+
 ## Claim what you are examining
 
 Same protocol as triage/unblock: before judging an issue, set `assignee` to yourself and add `ai:in-progress` + `agent:<your-harness>`; remove it when you finish that issue, whether you acted or left it alone. One at a time, not a batch up front.
@@ -35,4 +55,4 @@ Don't touch `ai:agent-ready` tickets' specification quality — that's triage's 
 
 ## Report
 
-One batch table at the end: issue, verdict (`retired — duplicate of <ID>` / `retired — shipped, see <evidence>` / `retired — overtaken, see <evidence>` / `needs human call, see <reasoning>` / `left alone`), and the evidence or reasoning for each. Total retired vs. flagged vs. left alone. If anything is flagged for a human call, that's the section I read first.
+One batch table at the end: issue, verdict (`retired — duplicate of <ID>` / `retired — shipped, see <evidence>` / `retired — overtaken, see <evidence>` / `needs human call, see <reasoning>` / `skipped — valid backlog review receipt` / `left alone`), and the evidence or reasoning for each. Total retired vs. flagged vs. skipped (valid receipt) vs. left alone. If anything is flagged for a human call, that's the section I read first.

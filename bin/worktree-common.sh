@@ -64,6 +64,13 @@ worktree_add() { # <worktree> <branch> <base-ref> [repo]
       return 0
     fi
     if [[ $attempt -lt $max_attempts ]] \
+      && grep -qiE 'missing but already registered worktree' <<<"$err"; then
+      warn "git worktree add found stale registration — pruning and retrying (attempt $attempt/$max_attempts)"
+      git -C "$repo" worktree prune 2>/dev/null || true
+      attempt=$((attempt + 1))
+      continue
+    fi
+    if [[ $attempt -lt $max_attempts ]] \
       && grep -qiE '\.lock|could not lock|cannot lock|unable to create|another git process|temporarily unavailable|resource deadlock|resource temporarily unavailable|device or resource busy|already exists|failed to read .*\.git/worktrees|commondir' <<<"$err"; then
       local delay_idx=$((attempt - 1))
       [[ $delay_idx -ge ${#delays[@]} ]] && delay_idx=$((${#delays[@]} - 1))
@@ -71,6 +78,12 @@ worktree_add() { # <worktree> <branch> <base-ref> [repo]
       sleep "${delays[$delay_idx]}"
       attempt=$((attempt + 1))
       continue
+    fi
+    if grep -qiE 'already used by worktree|already checked out at' <<<"$err"; then
+      die "git worktree add failed: $err — remove that worktree first or pass a slug to use a distinct branch"
+    fi
+    if grep -qiE 'already exists' <<<"$err"; then
+      die "git worktree add failed: $err — re-run with --resume to reuse it, or delete the stale branch with 'git branch -D $branch'"
     fi
     die "git worktree add failed: $err"
   done
@@ -310,7 +323,7 @@ ticket_number() {
   [[ "$1" =~ ^[A-Z]+-([0-9]+) ]] && { printf '%s' "${BASH_REMATCH[1]}"; return; }
   [[ "$1" =~ \#([0-9]+)$ ]] && { printf '%s' "${BASH_REMATCH[1]}"; return; }
   [[ "$1" =~ ^gh-([0-9]+)$ ]] && { printf '%s' "${BASH_REMATCH[1]}"; return; }
-  die "ticket must look like OPS-123 or owner/repo#123 (got '$1')"
+  die "ticket must look like OPS-123, GH-123, or owner/repo#123 (got '$1')"
 }
 
 # Filesystem- and git-ref-safe name for a ticket id.
@@ -463,18 +476,48 @@ kill_worktree_cwd_processes() { # <worktree>
   done
 }
 
+# Create a runtime/run/lock directory with 0700 and repair broader modes
+# without following symlinks (GH-957).
+ensure_private_dir() { # <dir>
+  local dir="$1"
+  mkdir -p -m 700 "$dir"
+  if [[ -d "$dir" && ! -L "$dir" ]]; then
+    chmod 700 "$dir" 2>/dev/null || true
+  fi
+}
+
+ensure_private_file() { # <file>
+  local file="$1"
+  if [[ -f "$file" && ! -L "$file" ]]; then
+    chmod 600 "$file" 2>/dev/null || true
+  fi
+}
+
 # Spawn a detached daemon in its own process group (setsid) so it survives the
 # parent shell exiting (OPS-306).
 spawn_daemon() { # <pidfile> <logfile> <workdir> <cmd...>
   local pidfile="$1" logfile="$2" workdir="$3"
   shift 3
-  mkdir -p "$(dirname "$pidfile")" "$(dirname "$logfile")"
+  ensure_private_dir "$(dirname "$pidfile")"
+  ensure_private_dir "$(dirname "$logfile")"
   local pid
   pid=$(
+    umask 077
     SPAWN_CWD="$workdir" SPAWN_LOG="$logfile" bun --eval '
       import { spawn } from "node:child_process";
-      import { openSync } from "node:fs";
-      const out = openSync(process.env.SPAWN_LOG, "a");
+      import { openSync, chmodSync, lstatSync } from "node:fs";
+      if (process.platform !== "win32" && typeof process.umask === "function") {
+        process.umask(0o077);
+      }
+      const out = openSync(process.env.SPAWN_LOG, "a", 0o600);
+      if (process.platform !== "win32") {
+        try {
+          const st = lstatSync(process.env.SPAWN_LOG);
+          if (!st.isSymbolicLink() && st.isFile() && (st.mode & 0o177) !== 0) {
+            chmodSync(process.env.SPAWN_LOG, 0o600);
+          }
+        } catch {}
+      }
       const args = process.argv.slice(1);
       const child = spawn(args[0], args.slice(1), {
         cwd: process.env.SPAWN_CWD,
@@ -487,7 +530,9 @@ spawn_daemon() { # <pidfile> <logfile> <workdir> <cmd...>
     ' "$@"
   )
   if [[ "$pid" =~ ^[0-9]+$ ]]; then
-    printf '%s\n' "$pid" >"$pidfile"
+    (umask 077 && printf '%s\n' "$pid" >"$pidfile")
+    ensure_private_file "$pidfile"
+    ensure_private_file "$logfile"
   else
     die "failed to spawn daemon: $*"
   fi
@@ -585,16 +630,18 @@ read_ports() { # <worktree> → prints "api web"
 }
 
 write_ports() { # <worktree> <api> <web>
-  mkdir -p "$(run_dir "$1")"
-  printf 'api=%s\nweb=%s\n' "$2" "$3" >"$(run_dir "$1")/ports"
+  ensure_private_dir "$(run_dir "$1")"
+  (umask 077 && printf 'api=%s\nweb=%s\n' "$2" "$3" >"$(run_dir "$1")/ports")
+  ensure_private_file "$(run_dir "$1")/ports"
 }
 
 # Persist the adapter override separately from daemon pidfiles so a supervisor
 # can safely reconstruct a dead serve command. An empty value explicitly means
 # live adapters; a missing file is different and defaults to fake below.
 write_adapter_override() { # <worktree> <adapter-or-empty>
-  mkdir -p "$(run_dir "$1")"
-  printf 'adapter=%s\n' "$2" >"$(run_dir "$1")/adapter"
+  ensure_private_dir "$(run_dir "$1")"
+  (umask 077 && printf 'adapter=%s\n' "$2" >"$(run_dir "$1")/adapter")
+  ensure_private_file "$(run_dir "$1")/adapter"
 }
 
 read_adapter_override() { # <worktree> → prints adapter, including empty for live
@@ -1032,13 +1079,27 @@ adapter_banner() { # <adapter from /health>
 # Teardown is two-phase so the waits overlap: term_daemon every pidfile first,
 # then await_daemon each — total cost is the slowest daemon's exit, not the
 # sum of three sequential timeouts.
-term_daemon() { # <pidfile> <label>
-  if pid_alive "$1"; then
-    local pid
-    pid="$(cat "$1")"
-    info "stopping $2 (pid $pid)"
-    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+# Verifies process identity when an expected command substring is supplied and
+# clears stale pidfiles rather than signalling a recycled PID (GH-828).
+term_daemon() { # <pidfile> <label> [expected-cmd-substring]
+  local pidfile="$1" label="$2" expected="${3:-}" pid cmd
+  [[ -f "$pidfile" ]] || return 0
+  pid="$(cat "$pidfile" 2>/dev/null || true)"
+  if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+    warn "stale pidfile for $label ($pidfile, pid ${pid:-empty}) — removing"
+    rm -f "$pidfile"
+    return 0
   fi
+  if [[ -n "$expected" ]]; then
+    cmd="$(ps -o command= -p "$pid" 2>/dev/null || true)"
+    if [[ -n "$cmd" && "$cmd" != *"$expected"* ]]; then
+      warn "refusing to signal recycled pid $pid for $label (expected '$expected', got '$cmd') — removing stale pidfile"
+      rm -f "$pidfile"
+      return 0
+    fi
+  fi
+  info "stopping $label (pid $pid)"
+  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
 }
 
 await_daemon() { # <pidfile> <label>
@@ -1093,6 +1154,8 @@ run_bun_install_trap() { # <trap-definition>
 rename_dir_atomic() { # <src> <dst>
   if mv --version >/dev/null 2>&1; then
     mv -T "$1" "$2" 2>/dev/null
+  elif command -v perl >/dev/null 2>&1; then
+    perl -e 'rename($ARGV[0], $ARGV[1]) or exit 1' -- "$1" "$2" 2>/dev/null
   else
     bun -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$1" "$2" 2>/dev/null
   fi
@@ -1136,7 +1199,8 @@ write_bun_lock_stamp() { # <dir>
     return 1
   fi
   digest=${digest%% *}
-  if [[ -z "$digest" ]] || ! printf '%s\n' "${digest,,}" > "$stamp" 2>/dev/null; then
+  digest=$(printf '%s' "$digest" | tr '[:upper:]' '[:lower:]') || { rm -f "$stamp"; return 1; }
+  if [[ -z "$digest" ]] || ! printf '%s\n' "$digest" > "$stamp" 2>/dev/null; then
     rm -f "$stamp"
     return 1
   fi

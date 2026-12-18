@@ -12,10 +12,20 @@ import { test, expect } from "bun:test";
 const expectEqual = (a, b, msg) => expect(a, msg).toEqual(b);
 const expectTrue = (v, msg) => expect(v, msg).toBeTruthy();
 import {
+  analyzeOwnedPathsScope,
+  broadOwnedPaths,
+  duplicateOwnedPathsSections,
+  effectiveCollisionPaths,
   hardPathConflicts,
+  isBroadOwnedPath,
+  ownedPathsContention,
+  parseBroadOwnedPathsDeclaration,
   pathOverlaps,
   parseOwnedPaths,
   parseVerificationCommand,
+  parseVerificationSpec,
+  parseManualVerificationOutcome,
+  diagnoseVerificationCommandExecution,
   effectiveOwnedPaths,
   globToRegExp,
   globsOverlap,
@@ -126,11 +136,68 @@ test("missing section yields no paths (caller decides what that means)", () => {
   expectEqual(parseOwnedPaths("## Problem\n\nno paths here"), []);
 });
 
-test("effectiveOwnedPaths turns unparseable into the maximal glob, not a skip", () => {
-  expectEqual(effectiveOwnedPaths("## Problem\n\nno paths here"), ["**"]);
+test("effectiveOwnedPaths returns [] when unparseable so missing Owned Paths never lock the entire repo (GH-2492)", () => {
+  expectEqual(effectiveOwnedPaths("## Problem\n\nno paths here"), []);
   expectEqual(effectiveOwnedPaths("## Owned Paths\n\n- `app/api.ts`"), [
     "app/api.ts",
   ]);
+});
+
+test("parseOwnedPaths handles inline annotations and comma-separated backticked paths (GH-2492)", () => {
+  const desc = `## Owned Paths
+
+- \`src/a.ts\` — fix null guard
+- \`src/b.ts\`, \`src/c.ts\`
+- \`src/d.ts\`: update helper`;
+  expectEqual(parseOwnedPaths(desc), [
+    "src/a.ts",
+    "src/b.ts",
+    "src/c.ts",
+    "src/d.ts",
+  ]);
+});
+
+test("broadOwnedPaths, duplicateOwnedPathsSections, and ownedPathsContention detect parallel bottlenecks (GH-2492)", () => {
+  expect(isBroadOwnedPath("src/api.ts")).toBe(false);
+  expect(isBroadOwnedPath("Dockerfile")).toBe(false);
+  expect(isBroadOwnedPath("src/**")).toBe(true);
+  expect(isBroadOwnedPath("src/services")).toBe(true);
+  expect(isBroadOwnedPath("src/services/")).toBe(true);
+  expect(isBroadOwnedPath("dist/**", { allowGlobs: ["dist/**"] })).toBe(false);
+
+  const dupDesc = `## Owned Paths\n- \`src/**\`\n\n## Owned Paths\n- \`src/a.ts\``;
+  expectEqual(broadOwnedPaths(dupDesc), ["src/**"]);
+  expectEqual(duplicateOwnedPathsSections(dupDesc), 2);
+
+  const contention = ownedPathsContention(
+    [
+      {
+        identifier: "CLNT-1",
+        description: "## Owned Paths\n- `backend/services/**`",
+      },
+    ],
+    [
+      {
+        identifier: "CLNT-2",
+        description: "## Owned Paths\n- `backend/services/auth.py`",
+      },
+      {
+        identifier: "CLNT-3",
+        description: "## Owned Paths\n- `backend/services/billing.py`",
+      },
+      { identifier: "CLNT-4", description: "## Problem\nNo owned paths" },
+    ],
+  );
+  expectEqual(contention[0], {
+    identifier: "CLNT-1",
+    state: "in_progress",
+    scopeKind: "broad_unexplained",
+    exclusiveMode: null,
+    broadExplained: false,
+    rationale: null,
+    broadPaths: ["backend/services/**"],
+    collidesWith: ["CLNT-2", "CLNT-3"],
+  });
 });
 
 test("identical and nested globs overlap", () => {
@@ -351,15 +418,14 @@ test("CW-363 and CLNT-609 are concurrent-safe (different repos, same globs)", ()
   expectTrue(pathsCollide(a, b), "same repo: must serialize");
 });
 
-test("nextDispatchable skips collisions but still picks up unparseable Owned Paths", () => {
+test("nextDispatchable skips collisions and does not treat unparseable Owned Paths as a whole-repo lock (GH-2492)", () => {
   const inFlight = [{ id: "A", ownedPaths: ["app/services/**"] }];
   const candidates = [
     { id: "B", ownedPaths: ["app/services/api.ts"] }, // collides
-    { id: "C", ownedPaths: [] }, // unparseable, but nothing else queued ahead of it collides
+    { id: "C", ownedPaths: [] }, // unparseable does not collide with A
     { id: "D", ownedPaths: ["docs/**"] }, // free
   ];
-  // C is treated as owning everything, so it collides with A (in flight) too — D is next in queue order and free.
-  expectEqual(nextDispatchable(candidates, inFlight)?.id, "D");
+  expectEqual(nextDispatchable(candidates, inFlight)?.id, "C");
 });
 
 test("unparseable Owned Paths still dispatches when nothing is in flight", () => {
@@ -367,10 +433,10 @@ test("unparseable Owned Paths still dispatches when nothing is in flight", () =>
   expectEqual(nextDispatchable(candidates, [])?.id, "C");
 });
 
-test("two unparseable-Owned-Paths tickets serialize against each other", () => {
+test("two unparseable-Owned-Paths tickets do not lock the entire repo against each other (GH-2492)", () => {
   const inFlight = [{ id: "A", ownedPaths: [] }];
   const candidates = [{ id: "B", ownedPaths: [] }];
-  expectEqual(nextDispatchable(candidates, inFlight), undefined);
+  expectEqual(nextDispatchable(candidates, inFlight)?.id, "B");
 });
 
 test("nothing dispatchable returns undefined rather than throwing", () => {
@@ -942,4 +1008,255 @@ test("parseVerificationCommand: bare command line accepted, prose and missing se
     parseVerificationCommand("## Verification evidence\n`bun test`\n"),
     null,
   );
+});
+
+test("parseVerificationSpec: distinct diagnostics for absent, embedded, generic/vague, incomplete manual, and unavailable dependency (GH-2500)", () => {
+  // Absent verification
+  const missing = parseVerificationSpec("## Owned Paths\n- src/a.ts\n");
+  expect(missing.ok).toBe(false);
+  expect(missing.status).toBe("missing_verification");
+
+  // Command embedded outside a supported verification section
+  const embedded = parseVerificationSpec(`## Acceptance Criteria
+- [ ] Run \`bun test src/a.test.ts\` and confirm it passes.
+
+## Owned Paths
+- src/a.ts
+`);
+  expect(embedded.ok).toBe(false);
+  expect(embedded.status).toBe("embedded_outside_verification_section");
+  expect(embedded.embeddedCommands[0]).toEqual({
+    heading: "Acceptance Criteria",
+    command: "bun test src/a.test.ts",
+  });
+  expect(embedded.diagnostic).toContain(
+    "embedded outside a supported verification section",
+  );
+  expect(embedded.diagnostic).toContain("bun test src/a.test.ts");
+
+  // Generic substitute alone rejected; combined with targeted test accepted
+  const generic = parseVerificationSpec(
+    "## Verification Command\n```bash\ngit diff --check\n```\n",
+  );
+  expect(generic.ok).toBe(false);
+  expect(generic.status).toBe("generic_or_vague_verification");
+
+  const combined = parseVerificationSpec(
+    "## Verification Command\n```bash\nbun test src/a.test.ts && git diff --check\n```\n",
+  );
+  expect(combined.ok).toBe(true);
+  expect(combined.mode).toBe("command");
+
+  // Vague manual prose rejected
+  const vague = parseVerificationSpec(
+    "## Verification Command\nVerify manually in browser.\n",
+  );
+  expect(vague.ok).toBe(false);
+  expect(vague.status).toBe("generic_or_vague_verification");
+
+  // Numbered heading supported by shared parser
+  const numbered = parseVerificationSpec(
+    "### 3. Verification Command:\n`bun test src/a.test.ts`\n",
+  );
+  expect(numbered.ok).toBe(true);
+  expect(numbered.command).toBe("bun test src/a.test.ts");
+
+  // Valid structured Manual Verification (manual-only route)
+  const validManual = parseVerificationSpec(`## Owned Paths
+- app/styles/mobile.css
+
+## Manual Verification
+- **Setup:** Local dev server on iPhone 14 viewport (390x844), seeded demo account.
+- **Steps:** Open /dashboard, tap menu button, scroll to bottom.
+- **Pass criteria:** Header stays sticky without horizontal overflow or overlapping cards.
+- **Evidence:** Before/after mobile screenshots attached to the PR.
+`);
+  expect(validManual.ok).toBe(true);
+  expect(validManual.mode).toBe("manual");
+  expect(validManual.manual.complete).toBe(true);
+  expect(validManual.manual.missingFields).toEqual([]);
+
+  // Incomplete Manual Verification names missing fields
+  const incompleteManual = parseVerificationSpec(`## Manual Verification
+- **Setup:** Local dev server.
+- **Steps:** Open /dashboard.
+`);
+  expect(incompleteManual.ok).toBe(false);
+  expect(incompleteManual.status).toBe("incomplete_manual_verification");
+  expect(incompleteManual.manual.missingFields).toEqual([
+    "Pass criteria",
+    "Evidence",
+  ]);
+  expect(incompleteManual.diagnostic).toContain("Pass criteria, Evidence");
+
+  // Unavailable dependency reported explicitly
+  const unavailable = parseVerificationSpec(`## Manual Verification
+- **Setup:** Physical iOS device with Apple Pay sandbox card.
+- **Steps:** Complete checkout with Apple Pay.
+- **Pass criteria:** Receipt renders with transaction ID.
+- **Evidence:** Device screen recording.
+- **Unavailable dependency:** Requires physical iOS device with Apple Pay wallet not available in runner environment.
+`);
+  expect(unavailable.ok).toBe(false);
+  expect(unavailable.status).toBe("manual_dependency_unavailable");
+  expect(unavailable.diagnostic).toContain("physical iOS device");
+
+  // Command paired with explicit Manual Verification preserves command mode + manual metadata
+  const paired = parseVerificationSpec(`## Verification Command
+\`npx playwright test tests/checkout.spec.ts\`
+
+## Manual Verification
+- **Setup:** Staging checkout with demo card.
+- **Steps:** Submit form on mobile Safari.
+- **Pass criteria:** Confirmation banner visible above the fold.
+- **Evidence:** Screenshot attached to PR.
+`);
+  expect(paired.ok).toBe(true);
+  expect(paired.mode).toBe("command");
+  expect(paired.command).toBe("npx playwright test tests/checkout.spec.ts");
+  expect(paired.manual.complete).toBe(true);
+});
+
+test("parseManualVerificationOutcome and diagnoseVerificationCommandExecution (GH-2500)", () => {
+  expect(
+    parseManualVerificationOutcome(
+      "## Handoff\n- Manual verification: pass — attached 390px screenshot\n",
+    ),
+  ).toEqual({ outcome: "pass", evidence: "attached 390px screenshot" });
+  expect(
+    parseManualVerificationOutcome(
+      "- Manual verification: blocked — staging OAuth sandbox unreachable",
+    ),
+  ).toEqual({
+    outcome: "blocked",
+    evidence: "staging OAuth sandbox unreachable",
+  });
+  expect(parseManualVerificationOutcome("no manual line here")).toEqual({
+    outcome: null,
+    evidence: null,
+  });
+
+  // Unexecutable command (exit 127 / missing binary) vs normal failing test (exit 1)
+  const missingBin = diagnoseVerificationCommandExecution({
+    passed: false,
+    exitCode: 127,
+    output: "sh: 1: vitest: command not found",
+  });
+  expect(missingBin?.code).toBe("verification_command_unexecutable");
+  expect(missingBin?.detail).toContain("could not execute where verified");
+
+  const assertionFail = diagnoseVerificationCommandExecution({
+    passed: false,
+    exitCode: 1,
+    output: "AssertionError: expected 200 to equal 500",
+  });
+  expect(assertionFail).toBeNull();
+});
+
+test("broad Owned Paths exclusive dispatch route: broad-only eligible, broad collision, narrow concurrency, and distinct missing/malformed (GH-2502)", () => {
+  const scopeExclusiveDesc = `## Owned Paths
+- \`legalease/main/templates/**\`
+- **Broad scope:** exclusive — cross-cutting mobile accessibility template migration
+`;
+  const repoExclusiveDesc = `## Owned Paths
+- \`**\`
+- **Broad scope:** repo-exclusive — repository-wide lint and formatter migration
+`;
+  const narrowOverlapDesc = `## Owned Paths
+- \`legalease/main/templates/case_detail.html\`
+`;
+  const narrowDisjointDesc = `## Owned Paths
+- \`legalease/billing/invoice.py\`
+`;
+  const narrowDisjoint2Desc = `## Owned Paths
+- \`legalease/auth/views.py\`
+`;
+  const missingDesc = `## Problem & Context
+No owned paths at all.`;
+
+  // 1. Parsing & classification keeps all 4 states distinct
+  const scopeAnalysis = analyzeOwnedPathsScope(scopeExclusiveDesc);
+  expect(scopeAnalysis.kind).toBe("broad_explained");
+  expect(scopeAnalysis.exclusiveMode).toBe("exclusive");
+  expect(scopeAnalysis.paths).toEqual(["legalease/main/templates/**"]);
+  expect(scopeAnalysis.collisionPaths).toEqual(["legalease/main/templates/**"]);
+  expect(scopeAnalysis.rationale).toContain("mobile accessibility");
+
+  const repoAnalysis = analyzeOwnedPathsScope(repoExclusiveDesc);
+  expect(repoAnalysis.kind).toBe("broad_explained");
+  expect(repoAnalysis.exclusiveMode).toBe("repo-exclusive");
+  expect(repoAnalysis.collisionPaths).toEqual(["**"]);
+  expect(effectiveCollisionPaths(repoExclusiveDesc)).toEqual(["**"]);
+
+  const missingAnalysis = analyzeOwnedPathsScope(missingDesc);
+  expect(missingAnalysis.kind).toBe("missing_or_malformed");
+  expect(missingAnalysis.collisionPaths).toEqual([]);
+
+  const badRationale = parseBroadOwnedPathsDeclaration(
+    "## Owned Paths\n- `src/**`\n- **Broad scope:** exclusive — TBD\n",
+  );
+  expect(badRationale.declared).toBe(true);
+  expect(badRationale.valid).toBe(false);
+  expect(badRationale.diagnostic).toContain("concrete rationale");
+
+  // 2. Broad-only eligible when no colliding work is in flight
+  const broadCandidate = {
+    identifier: "CLNT-100",
+    description: scopeExclusiveDesc,
+  };
+  const repoCandidate = {
+    identifier: "CLNT-101",
+    description: repoExclusiveDesc,
+  };
+  expect(nextDispatchable([broadCandidate], [])?.identifier).toBe("CLNT-100");
+  expect(nextDispatchable([repoCandidate], [])?.identifier).toBe("CLNT-101");
+
+  // 3. Broad collision:
+  //    - scope-exclusive collides with overlapping narrow ticket, allows disjoint narrow ticket
+  const narrowOverlap = {
+    identifier: "CLNT-102",
+    description: narrowOverlapDesc,
+  };
+  const narrowDisjoint = {
+    identifier: "CLNT-103",
+    description: narrowDisjointDesc,
+  };
+  const narrowDisjoint2 = {
+    identifier: "CLNT-104",
+    description: narrowDisjoint2Desc,
+  };
+  expect(
+    nextDispatchable([narrowOverlap, narrowDisjoint], [broadCandidate])
+      ?.identifier,
+  ).toBe("CLNT-103");
+  expect(nextDispatchable([broadCandidate], [narrowOverlap])).toBeUndefined();
+  expect(nextDispatchable([broadCandidate], [narrowDisjoint])?.identifier).toBe(
+    "CLNT-100",
+  );
+
+  //    - repo-exclusive waits when ANY ticket is in flight, and blocks ALL others while running
+  expect(nextDispatchable([repoCandidate], [narrowDisjoint])).toBeUndefined();
+  expect(
+    nextDispatchable([narrowDisjoint, narrowDisjoint2], [repoCandidate]),
+  ).toBeUndefined();
+
+  // 4. Normal narrow concurrency remains unaffected
+  expect(
+    nextDispatchable([narrowDisjoint2], [narrowDisjoint])?.identifier,
+  ).toBe("CLNT-104");
+
+  // 5. Lock-holder diagnostics distinguish exclusive, repo-exclusive, and unexplained broad
+  const contention = ownedPathsContention(
+    [broadCandidate],
+    [narrowOverlap, narrowDisjoint],
+  );
+  expect(contention).toHaveLength(1);
+  expect(contention[0]).toMatchObject({
+    identifier: "CLNT-100",
+    state: "in_progress",
+    scopeKind: "broad_explained",
+    exclusiveMode: "exclusive",
+    broadExplained: true,
+    collidesWith: ["CLNT-102"],
+  });
 });

@@ -1,3 +1,6 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test, expect } from "bun:test";
 import { computeCapacity, formatPulse, gatherPulse } from "./pulse.mjs";
 
@@ -570,4 +573,261 @@ test("formatPulse renders CAPACITY & FLOW before WORKSPACE", () => {
   expect(output).toContain("4/8");
   expect(output).toContain("2");
   expect(output).toContain("HOLD_OR_BUNDLE");
+});
+
+test("computeCapacity flags low disk as DRAIN_OR_CLEANUP and separates escalated PRs", () => {
+  const lowDisk = computeCapacity({
+    activeRuns: 1,
+    runnerCap: 8,
+    openMergeablePrs: 2,
+    openEscalatedPrs: 10,
+    diskFreeGb: 3.2,
+    worktreeCount: 14,
+  });
+  expect(lowDisk.verdict).toBe("DRAIN_OR_CLEANUP");
+  expect(lowDisk.openReadyPrs).toBe(2);
+  expect(lowDisk.openMergeablePrs).toBe(2);
+  expect(lowDisk.openEscalatedPrs).toBe(10);
+  expect(lowDisk.diskFreeGb).toBe(3.2);
+  expect(lowDisk.worktreeCount).toBe(14);
+});
+
+test("gatherPulse excludes escalated PRs from openReadyPrs and probes disk/worktrees", async () => {
+  const fakeForge = {
+    prList: (_repo, opts) => {
+      if (opts?.state === "merged") return [];
+      return [
+        {
+          number: 1,
+          title: "Ready PR",
+          headRefName: "feat/a",
+          isDraft: false,
+          labels: [{ name: "ai:needs-review" }],
+          statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+        },
+        {
+          number: 2,
+          title: "Held security PR",
+          headRefName: "feat/sec",
+          isDraft: false,
+          labels: [{ name: "escalated" }],
+          statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+        },
+      ];
+    },
+    runList: () => [],
+  };
+  const fakeWorkspaceProbe = (args) => {
+    if (args[0] === "df") {
+      return {
+        ok: true,
+        out: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 100000000 80000000 10485760 89% /\n",
+        err: "",
+      };
+    }
+    if (args[0] === "git" && args[1] === "worktree") {
+      return {
+        ok: true,
+        out: "worktree /repo\nHEAD abc\n\nworktree /wt/1\nHEAD def\n",
+        err: "",
+      };
+    }
+    return { ok: true, out: "", err: "" };
+  };
+
+  const pulse = await gatherPulse({
+    repo: "factory",
+    forge: fakeForge,
+    workspaceProbe: fakeWorkspaceProbe,
+    controlPlane: null,
+    fetchFn: async () => {
+      throw new Error("offline");
+    },
+    execFn: () => ({ ok: false, out: "", err: "" }),
+  });
+
+  expect(pulse.capacity.openReadyPrs).toBe(1);
+  expect(pulse.capacity.openMergeablePrs).toBe(1);
+  expect(pulse.capacity.openEscalatedPrs).toBe(1);
+  expect(pulse.capacity.diskFreeGb).toBe(10);
+  expect(pulse.capacity.worktreeCount).toBe(2);
+});
+
+test("gatherPulse probes ~/.t3/worktrees when absent and when populated", async () => {
+  const missingDir = path.join(
+    tmpdir(),
+    `pulse-t3-missing-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  );
+  const absentPulse = await gatherPulse({
+    port: deadPort(),
+    webPort: deadPort(),
+    fetchLinear: false,
+    fetchGitHub: false,
+    workspaceProbe: testWorkspaceProbe,
+    t3WorktreesDir: missingDir,
+  });
+  expect(absentPulse.capacity.t3WorktreeCount).toBeNull();
+  expect(absentPulse.capacity.t3WorktreeGb).toBeNull();
+  expect(formatPulse(absentPulse)).not.toContain("T3 worktrees");
+
+  const t3Dir = mkdtempSync(path.join(tmpdir(), "pulse-t3-worktrees-"));
+  try {
+    // 2-level T3 layout: <repo>/<worktree> plus a loose log file and empty repo dir
+    mkdirSync(path.join(t3Dir, "repo-a", "wt-1"), { recursive: true });
+    mkdirSync(path.join(t3Dir, "repo-a", "wt-2"), { recursive: true });
+    writeFileSync(path.join(t3Dir, "repo-a", "universal2.log"), "log\n");
+    mkdirSync(path.join(t3Dir, "repo-empty"), { recursive: true });
+    // 1-level worktree layout: <worktree>/.git
+    mkdirSync(path.join(t3Dir, "direct-wt"), { recursive: true });
+    writeFileSync(path.join(t3Dir, "direct-wt", ".git"), "gitdir: /tmp/x\n");
+
+    const duWorkspaceProbe = (args) => {
+      if (args[0] === "df") {
+        return {
+          ok: true,
+          out: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 100000000 80000000 4194304 95% /\n",
+          err: "",
+        };
+      }
+      if (args[0] === "git" && args[1] === "worktree") {
+        return {
+          ok: true,
+          out: "worktree /repo\nHEAD abc\n",
+          err: "",
+        };
+      }
+      if (args[0] === "du" && args[1] === "-sk" && args[2] === t3Dir) {
+        // 15 GiB in 1024-byte blocks
+        return { ok: true, out: `15728640\t${t3Dir}\n`, err: "" };
+      }
+      return testWorkspaceProbe(args);
+    };
+
+    const populatedPulse = await gatherPulse({
+      port: deadPort(),
+      webPort: deadPort(),
+      fetchLinear: false,
+      fetchGitHub: false,
+      workspaceProbe: duWorkspaceProbe,
+      t3WorktreesDir: t3Dir,
+    });
+
+    expect(populatedPulse.capacity.t3WorktreeCount).toBe(3);
+    expect(populatedPulse.capacity.t3WorktreeGb).toBe(15);
+    expect(populatedPulse.capacity.verdict).toBe("DRAIN_OR_CLEANUP");
+    expect(populatedPulse.capacity.reason).toContain("3 T3 worktrees");
+    expect(populatedPulse.capacity.reason).toContain("15 GiB");
+
+    const rendered = formatPulse(populatedPulse);
+    expect(rendered).toContain("3 T3 worktrees (15 GiB)");
+    expect(rendered).toContain("~/.t3/worktrees has 3 worktrees (15 GiB)");
+  } finally {
+    rmSync(t3Dir, { recursive: true, force: true });
+  }
+});
+
+test("gatherPulse skips recursive du -sk on healthy disks unless measureT3WorktreeSize is enabled (GH-2504)", async () => {
+  const t3Dir = mkdtempSync(path.join(tmpdir(), "pulse-t3-healthy-"));
+  try {
+    mkdirSync(path.join(t3Dir, "repo-a", "wt-1"), { recursive: true });
+    mkdirSync(path.join(t3Dir, "repo-a", "wt-2"), { recursive: true });
+
+    let duCalls = 0;
+    const healthyDiskProbe = (args) => {
+      if (args[0] === "df") {
+        // 50 GiB available (>= 2 * 5 GiB threshold)
+        return {
+          ok: true,
+          out: "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1 100000000 50000000 52428800 50% /\n",
+          err: "",
+        };
+      }
+      if (args[0] === "du") {
+        duCalls += 1;
+        return { ok: true, out: `2097152\t${t3Dir}\n`, err: "" };
+      }
+      return testWorkspaceProbe(args);
+    };
+
+    const fastPulse = await gatherPulse({
+      port: deadPort(),
+      webPort: deadPort(),
+      fetchLinear: false,
+      fetchGitHub: false,
+      workspaceProbe: healthyDiskProbe,
+      t3WorktreesDir: t3Dir,
+    });
+    expect(duCalls).toBe(0);
+    expect(fastPulse.capacity.diskFreeGb).toBe(50);
+    expect(fastPulse.capacity.t3WorktreeCount).toBe(2);
+    expect(fastPulse.capacity.t3WorktreeGb).toBeNull();
+
+    const explicitDuPulse = await gatherPulse({
+      port: deadPort(),
+      webPort: deadPort(),
+      fetchLinear: false,
+      fetchGitHub: false,
+      workspaceProbe: healthyDiskProbe,
+      t3WorktreesDir: t3Dir,
+      measureT3WorktreeSize: true,
+    });
+    expect(duCalls).toBe(1);
+    expect(explicitDuPulse.capacity.t3WorktreeCount).toBe(2);
+    expect(explicitDuPulse.capacity.t3WorktreeGb).toBe(2);
+  } finally {
+    rmSync(t3Dir, { recursive: true, force: true });
+  }
+});
+
+test("gatherPulse prefers async forge methods and runs GitHub probes concurrently (GH-2506)", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const delay = async (value) => {
+    inFlight += 1;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    await new Promise((r) => setTimeout(r, 25));
+    inFlight -= 1;
+    return value;
+  };
+
+  const asyncForge = {
+    prList() {
+      throw new Error("should use prListAsync");
+    },
+    runList() {
+      throw new Error("should use runListAsync");
+    },
+    prListAsync(_repo, { state }) {
+      if (state === "open") {
+        return delay([
+          {
+            number: 10,
+            title: "Async PR",
+            headRefName: "feat/x",
+            isDraft: false,
+            labels: [],
+            statusCheckRollup: [{ status: "COMPLETED", conclusion: "SUCCESS" }],
+          },
+        ]);
+      }
+      return delay([
+        { number: 9, mergedAt: new Date(Date.now() - 60_000).toISOString() },
+      ]);
+    },
+    runListAsync() {
+      return delay([{ databaseId: 1, status: "in_progress" }]);
+    },
+  };
+
+  const pulse = await gatherPulse({
+    port: deadPort(),
+    webPort: deadPort(),
+    fetchLinear: false,
+    forge: asyncForge,
+    workspaceProbe: testWorkspaceProbe,
+  });
+  expect(maxInFlight).toBe(3);
+  expect(pulse.prs.total).toBe(1);
+  expect(pulse.capacity.activeRuns).toBe(1);
+  expect(pulse.capacity.mergedLastHour).toBe(1);
 });

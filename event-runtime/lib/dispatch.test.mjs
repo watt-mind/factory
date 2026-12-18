@@ -340,7 +340,7 @@ describe("dispatch planner refusals (WM-108, dispatch doc §§2–5)", () => {
     });
   });
 
-  test("an in-flight ticket with NO parseable Owned Paths owns everything (imported bias, §4)", () => {
+  test("an in-flight ticket with NO parseable Owned Paths does not lock the entire repo (GH-2492)", () => {
     const refusal = worktreeDispatchGate(
       { repo: "wt29", ticket: "WM-500" },
       openWorld({
@@ -352,10 +352,105 @@ describe("dispatch planner refusals (WM-108, dispatch doc §§2–5)", () => {
         ],
       }),
     );
-    expect(refusal).toEqual({
+    expect(refusal).toBeNull();
+  });
+
+  test("explained broad Owned Paths: repo-exclusive eligible when idle, refused on broad collision even in advisory mode (GH-2502)", () => {
+    const repoExclusiveDesc = `## Owned Paths
+- **
+- **Broad scope:** repo-exclusive — repo-wide lint migration across all modules
+
+## Verification Command
+\`bun run lint\`
+`;
+    const scopeExclusiveDesc = `## Owned Paths
+- src/feature-a/**
+- **Broad scope:** exclusive — cross-cutting feature-a refactor
+
+## Verification Command
+\`bun test src/feature-a\`
+`;
+    const narrowFeatureA = "## Owned Paths\n- src/feature-a/api.ts\n";
+    const narrowFeatureB = "## Owned Paths\n- src/feature-b/other.ts\n";
+
+    // Broad-only eligible when no in-flight tickets exist
+    const idleRepo = plan(
+      { repo: "wt29", ticket: "WM-510" },
+      openWorld({
+        fetchTicket: () => ({
+          identifier: "WM-510",
+          title: "Repo lint sweep",
+          description: repoExclusiveDesc,
+          state: { name: "Todo" },
+          assignee: null,
+          labels: { nodes: [{ name: "ai:agent-ready" }] },
+        }),
+        fetchInFlight: () => [],
+      }),
+    );
+    expect(idleRepo.outcome.decision).toBe("run");
+
+    // Repo-exclusive waits when any ticket is in flight
+    const blockedRepo = plan(
+      { repo: "wt29", ticket: "WM-510" },
+      openWorld({
+        fetchTicket: () => ({
+          identifier: "WM-510",
+          title: "Repo lint sweep",
+          description: repoExclusiveDesc,
+          state: { name: "Todo" },
+          assignee: null,
+          labels: { nodes: [{ name: "ai:agent-ready" }] },
+        }),
+        fetchInFlight: () => [
+          { identifier: "WM-401", description: narrowFeatureB },
+        ],
+      }),
+    );
+    expect(blockedRepo.outcome).toMatchObject({
       decision: "noop",
-      reason: "owned_paths_overlap",
+      reason: "broad_scope_exclusive_overlap",
     });
+
+    // In-flight scope-exclusive blocks overlapping narrow ticket, allows disjoint narrow ticket
+    const blockedOverlap = plan(
+      { repo: "wt29", ticket: "WM-511" },
+      openWorld({
+        fetchTicket: () => ({
+          identifier: "WM-511",
+          title: "Narrow A",
+          description: narrowFeatureA,
+          state: { name: "Todo" },
+          assignee: null,
+          labels: { nodes: [{ name: "ai:agent-ready" }] },
+        }),
+        fetchInFlight: () => [
+          { identifier: "WM-402", description: scopeExclusiveDesc },
+        ],
+      }),
+    );
+    expect(blockedOverlap.outcome).toMatchObject({
+      decision: "noop",
+      reason: "broad_scope_exclusive_overlap",
+    });
+
+    const allowedDisjoint = plan(
+      { repo: "wt29", ticket: "WM-512" },
+      openWorld({
+        fetchTicket: () => ({
+          identifier: "WM-512",
+          title: "Narrow B",
+          description: narrowFeatureB,
+          state: { name: "Todo" },
+          assignee: null,
+          labels: { nodes: [{ name: "ai:agent-ready" }] },
+        }),
+        fetchInFlight: () => [
+          { identifier: "WM-402", description: scopeExclusiveDesc },
+        ],
+      }),
+    );
+    expect(allowedDisjoint.outcome.decision).toBe("run");
   });
 
   test("disjoint Owned Paths do not refuse; the ticket's own In Progress row is ignored", () => {

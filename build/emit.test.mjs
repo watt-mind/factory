@@ -10,6 +10,7 @@ import {
   readlinkSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -21,6 +22,7 @@ import {
   emitToNodes,
   remoteGithubSlug,
   resolveFloorCheckouts,
+  splitFrontmatter,
 } from "./emit.mjs";
 
 const ROOT = path.resolve(import.meta.dir, "..");
@@ -1009,7 +1011,7 @@ test("floor, command, and skill prompts enforce Phase 2 throughput, bundling, ti
   const factorySkill = readShared("skills", "factory", "SKILL.md");
   expect(factorySkill).toContain("Non-blocking coordinator default");
   expect(factorySkill).toContain("reviewer != implementer");
-  expect(factorySkill).toContain("bun orchestrator/pulse.mjs");
+  expect(factorySkill).toContain("factory pulse");
 
   const orchestrate = readShared("skills", "factory-orchestrate", "SKILL.md");
   expect(orchestrate).toContain("## Non-blocking coordinator default");
@@ -1022,7 +1024,7 @@ test("floor, command, and skill prompts enforce Phase 2 throughput, bundling, ti
   expect(orchestrate).toContain(
     "## Capacity-aware concurrency and bundle slots",
   );
-  expect(orchestrate).toContain("bun orchestrator/pulse.mjs");
+  expect(orchestrate).toContain("factory pulse");
   expect(orchestrate).toContain("bundle/PR slots");
 });
 
@@ -1318,7 +1320,17 @@ test("emit packages /factory-baseline, bundled project-conventions/code-security
     path.join(ROOT, "docs", "project-conventions.md"),
     "utf8",
   );
-  for (const marker of ["PC-01", "PC-23", "W-13", "H-8", "R-6"]) {
+  for (const marker of [
+    "PC-01",
+    "PC-23",
+    "PC-24",
+    "W-13",
+    "H-8",
+    "R-6",
+    "Stylelint",
+    "shellcheck",
+    "actionlint",
+  ]) {
     expect(conventions).toContain(marker);
   }
 
@@ -1356,10 +1368,212 @@ test("emit packages /factory-baseline, bundled project-conventions/code-security
     "utf8",
   );
   expect(audit).toContain("docs/project-conventions.md");
-  expect(audit).toContain("PC-23");
+  expect(audit).toContain("PC-24");
   expect(audit).toContain("/factory-baseline");
 
   const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
   expect(readme).toContain("`/factory-baseline`");
-  expect(readme).toContain("PC-01`..`PC-23");
+  expect(readme).toContain("PC-01`..`PC-24");
+});
+
+test("SkillEvaluator quality config, proceed-with-gates trigger, and factory-work command delegation stay aligned", () => {
+  const qualityConfigPath = path.join(
+    ROOT,
+    "evals",
+    "skillevaluator-quality.yaml",
+  );
+  expect(existsSync(qualityConfigPath)).toBe(true);
+  const qualityConfig = Bun.YAML.parse(readFileSync(qualityConfigPath, "utf8"));
+  expect(qualityConfig.expected_headers).toEqual([]);
+  expect(qualityConfig.error_handling.mentioned.terms).toContain("blocked");
+  expect(qualityConfig.error_handling.mentioned.terms).toContain("triage");
+
+  const evalsReadme = readFileSync(
+    path.join(ROOT, "evals", "README.md"),
+    "utf8",
+  );
+  expect(evalsReadme).toContain("evals/skillevaluator-quality.yaml");
+
+  const proceed = readFileSync(
+    path.join(
+      ROOT,
+      "shared",
+      "skills",
+      "principle-proceed-with-gates",
+      "SKILL.md",
+    ),
+    "utf8",
+  );
+  const proceedFm = Bun.YAML.parse(proceed.match(/^---\n([\s\S]*?)\n---\n/)[1]);
+  expect(proceedFm.description).toMatch(/^Apply when /);
+
+  const work = readFileSync(
+    path.join(ROOT, "shared", "commands", "factory-work.md"),
+    "utf8",
+  );
+  expect(work).toContain("shared/commands/factory-ticket.md");
+  expect(work).toContain("shared/commands/factory-merge.md");
+  expect(work).not.toContain(
+    "This pull request has UX-review screenshot evidence",
+  );
+});
+
+test("skill-only targets preserve full SKILL.md on command/skill name collisions", () => {
+  for (const name of ["factory-arena", "factory-baseline", "factory-swarm"]) {
+    const source = readFileSync(
+      path.join(ROOT, "shared", "skills", name, "SKILL.md"),
+      "utf8",
+    );
+    for (const harness of ["codex", "gemini", "muse"]) {
+      const emitted = readFileSync(
+        path.join(ROOT, "dist", harness, "skills", name, "SKILL.md"),
+        "utf8",
+      );
+      expect(emitted).toBe(source);
+    }
+  }
+});
+
+test("emit preserves executable mode bits on bundled skill scripts", () => {
+  const srcScript = path.join(
+    ROOT,
+    "shared",
+    "skills",
+    "factory-statechart",
+    "scripts",
+    "statechart",
+  );
+  expect((statSync(srcScript).mode & 0o111) !== 0).toBe(true);
+
+  for (const dir of [
+    ["plugins", "core", "skills"],
+    ["dist", "codex", "skills"],
+    ["dist", "gemini", "skills"],
+    ["dist", "cursor", "skills"],
+    ["dist", "pi", "skills"],
+    ["dist", "muse", "skills"],
+  ]) {
+    const dest = path.join(
+      ROOT,
+      ...dir,
+      "factory-statechart",
+      "scripts",
+      "statechart",
+    );
+    expect(existsSync(dest)).toBe(true);
+    expect((statSync(dest).mode & 0o111) !== 0).toBe(true);
+  }
+});
+
+test("splitFrontmatter parses Prettier-wrapped multi-line YAML scalars", () => {
+  const md = [
+    "---",
+    "description:",
+    '  "Run the wrapped workflow safely."',
+    "argument-hint:",
+    '  "[--dry-run] [--limit N]"',
+    "---",
+    "",
+    "Body line.",
+    "",
+  ].join("\n");
+  const { fm, body } = splitFrontmatter(md);
+  expect(fm.description).toBe("Run the wrapped workflow safely.");
+  expect(fm["argument-hint"]).toBe("[--dry-run] [--limit N]");
+  expect(body.trim()).toBe("Body line.");
+});
+
+test("interactive commands and event-runtime scan prompts stay aligned on Backlog Review Receipt contract", () => {
+  const promptFiles = [
+    ["shared", "commands", "factory-sweep.md"],
+    ["shared", "commands", "factory-triage.md"],
+    ["shared", "commands", "factory-unblock.md"],
+    ["event-runtime", "agents", "sweep-scan.md"],
+    ["event-runtime", "agents", "triage-scan.md"],
+  ];
+
+  for (const rel of promptFiles) {
+    const text = readFileSync(path.join(ROOT, ...rel), "utf8");
+    expect(text).toContain("## Backlog Review Receipt");
+    expect(text).toContain("Disposition");
+    expect(text).toContain("Evidence");
+    expect(text).toContain("Review again when");
+    expect(text).toContain("Reviewed at");
+    expect(text).toMatch(/confirmed.*monitor.*blocked.*retired/);
+    expect(text).toMatch(/Labels alone never hide tickets/i);
+    expect(text).toMatch(/dispatch eligibility stays independent/i);
+  }
+
+  for (const rel of [
+    ["shared", "commands", "factory-triage.md"],
+    ["event-runtime", "agents", "triage-scan.md"],
+  ]) {
+    const text = readFileSync(path.join(ROOT, ...rel), "utf8");
+    expect(text).toContain("Backlog");
+    expect(text).toContain("zero-inbox");
+  }
+});
+
+test("emit packages shared/hooks/hooks.json into plugins/core, dist/gemini, and dist/codex", () => {
+  const src = readFileSync(
+    path.join(ROOT, "shared", "hooks", "hooks.json"),
+    "utf8",
+  );
+  const dstPath = path.join(ROOT, "plugins", "core", "hooks", "hooks.json");
+  expect(existsSync(dstPath)).toBe(true);
+  const dst = readFileSync(dstPath, "utf8");
+  expect(dst).toBe(src);
+  const parsed = JSON.parse(dst);
+  expect(parsed.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command).toBe(
+    "factory guard-hook",
+  );
+
+  const agyPath = path.join(ROOT, "dist", "gemini", "hooks.json");
+  expect(existsSync(agyPath)).toBe(true);
+  const agy = JSON.parse(readFileSync(agyPath, "utf8"));
+  expect(agy["factory-guard"]?.PreToolUse?.[0]?.hooks?.[0]?.command).toBe(
+    "factory guard-hook --harness antigravity",
+  );
+
+  const codexPath = path.join(ROOT, "dist", "codex", "hooks.json");
+  expect(existsSync(codexPath)).toBe(true);
+  const codex = JSON.parse(readFileSync(codexPath, "utf8"));
+  expect(codex.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command).toBe(
+    "factory guard-hook --harness codex",
+  );
+});
+
+test("emit --link symlinks Gemini skills into ~/.gemini/config/skills for Antigravity", () => {
+  const readme = readFileSync(path.join(ROOT, "README.md"), "utf8");
+  expect(readme).toContain("`~/.gemini/config/skills/`");
+
+  const fixture = makeEmitFixture();
+  const tempHome = mkdtempSync(path.join(tmpdir(), "emit-antigravity-home-"));
+  try {
+    const result = Bun.spawnSync({
+      cmd: ["bun", "build/emit.mjs", "--link"],
+      cwd: fixture,
+      env: { ...process.env, HOME: tempHome },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(result.exitCode).toBe(0);
+
+    for (const [linkRel, targetRel] of [
+      [".gemini/skills/ticket-spec", "dist/gemini/skills/ticket-spec"],
+      [".gemini/skills/factory-work", "dist/gemini/skills/factory-work"],
+      [".gemini/config/skills/ticket-spec", "dist/gemini/skills/ticket-spec"],
+      [".gemini/config/skills/factory-work", "dist/gemini/skills/factory-work"],
+    ]) {
+      const linkPath = path.join(tempHome, linkRel);
+      expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(linkPath)).toContain(targetRel);
+      expect(realpathSync(linkPath)).toBe(
+        realpathSync(path.join(fixture, targetRel)),
+      );
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+    rmSync(tempHome, { recursive: true, force: true });
+  }
 });

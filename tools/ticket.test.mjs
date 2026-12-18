@@ -40,6 +40,7 @@ import {
   unclaimTicket,
   fileTicket,
   closureCheckMessages,
+  verificationCheckMessages,
   doneCheckMessages,
   descriptionReplacementRequest,
   replacementSucceeded,
@@ -47,6 +48,19 @@ import {
   resolveRepoNameFromTicket,
   normalizeTicketRef,
   resolveRepoNameForFile,
+  isLinearIssueKey,
+  parseGithubRemoteSlug,
+  claimTicket,
+  controlPlaneMismatchWarning,
+  resolveControlPlaneTarget,
+  resolveControlPlaneForList,
+  summarizeTicketForList,
+  formatTicketListLine,
+  formatTicketList,
+  parseListLimit,
+  readBodyFile,
+  formatHelp,
+  hasHelpFlag,
   instanceConfigRoot,
   InstanceConfigMissingError,
   __resetLinearReposCache,
@@ -57,6 +71,7 @@ import {
 } from "./ticket.mjs";
 import { gql } from "../orchestrator/reaper.mjs";
 import { clampGithubBody, stampRun } from "../lib/control-plane/labels.mjs";
+import { memoryControlPlane } from "../lib/control-plane/memory.mjs";
 
 const LABELS = [
   { id: "l-ready", name: "ai:agent-ready" },
@@ -2101,4 +2116,1063 @@ test("CLI state guard enforces --pr and --merge-sha on Done transitions", () => 
   expect(repoOptDone.stderr).toBe("");
   expect(repoOptDone.exitCode).toBe(0);
   expect(repoOptDone.stdout).toContain("watt-mind/factory#1564 -> Done");
+});
+
+// ------------------------------------------------ CLI ergonomics (GH-2446) ---
+function spawnTicketInGithubRepo(args, { extraGhScript = "" } = {}) {
+  const root = realpathSync(
+    mkdtempSync(path.join(os.tmpdir(), "ticket-gh2446-")),
+  );
+  const repoDir = path.join(root, "repo");
+  const bin = path.join(root, "bin");
+  const ghLog = path.join(root, "gh.log");
+  const stdinLog = path.join(root, "gh-stdin.log");
+  const cliRoot = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+  );
+  try {
+    mkdirSync(path.join(root, "config"), { recursive: true });
+    mkdirSync(repoDir);
+    mkdirSync(bin);
+    writeFileSync(
+      path.join(bin, "gh"),
+      [
+        "#!/bin/sh",
+        'input=""',
+        'for a in "$@"; do [ "$a" = "-" ] && input=$(cat); done',
+        `printf '%s\\n' "$*" >> "${ghLog}"`,
+        `printf '%s\\n' "$input" >> "${stdinLog}"`,
+        extraGhScript || 'echo "stub gh: offline" >&2; exit 1',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      path.join(root, "config", "policy.yaml"),
+      "controlPlane:\n  kind: github\n",
+    );
+    writeFileSync(
+      path.join(root, "config", "repos.yaml"),
+      `repos:\n  - name: factory\n    path: ${repoDir}\n    github: watt-mind/factory\n    control_plane: github\n    project: Factory\n`,
+    );
+    const env = { ...process.env, FACTORY_REPOS_ROOT: root, HOME: root };
+    env.PATH = `${bin}${path.delimiter}${env.PATH ?? ""}`;
+    for (const name of Object.keys(env)) {
+      if (
+        name === "LINEAR_API_KEY" ||
+        name === "GH_TOKEN" ||
+        name === "GITHUB_TOKEN" ||
+        name.startsWith("FACTORY_GH_APP_")
+      )
+        delete env[name];
+    }
+    const result = Bun.spawnSync({
+      cmd: ["bun", path.join(cliRoot, "tools", "ticket.mjs"), ...args],
+      cwd: repoDir,
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return {
+      exitCode: result.exitCode,
+      stdout: result.stdout.toString(),
+      stderr: result.stderr.toString(),
+      ghCalls: existsSync(ghLog) ? readFileSync(ghLog, "utf8") : "",
+      ghStdin: existsSync(stdinLog) ? readFileSync(stdinLog, "utf8") : "",
+    };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("--help, -h, and help print real usage and exit 0 (GH-2446)", () => {
+  for (const args of [["--help"], ["-h"], ["help"]]) {
+    const result = spawnTicketInGithubRepo(args);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("Usage:");
+    expect(result.stdout).toContain("get");
+    expect(result.stdout).toContain("file");
+    expect(result.stdout).toContain("comment");
+    expect(result.stdout).not.toContain(
+      "see the header of tools/ticket.mjs for usage",
+    );
+  }
+});
+
+test("per-verb --help / -h / help <verb> print verb usage and exit 0 (GH-2446)", () => {
+  for (const args of [
+    ["file", "--help"],
+    ["file", "-h"],
+    ["help", "file"],
+    ["create", "--help"],
+  ]) {
+    const result = spawnTicketInGithubRepo(args);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("--project");
+    expect(result.stdout).toContain("--parent");
+    expect(result.stdout).toContain("--priority");
+    expect(result.stdout).not.toContain(
+      "see the header of tools/ticket.mjs for usage",
+    );
+  }
+
+  for (const args of [
+    ["comment", "--help"],
+    ["comment", "-h"],
+    ["help", "comment"],
+  ]) {
+    const result = spawnTicketInGithubRepo(args);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("--body");
+    expect(result.stdout).toContain("-b");
+  }
+
+  for (const alias of ["show", "view"]) {
+    const result = spawnTicketInGithubRepo([alias, "--help"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("get");
+  }
+
+  const bogus = spawnTicketInGithubRepo(["not-a-verb"]);
+  expect(bogus.exitCode).toBe(2);
+  const bogusHelp = spawnTicketInGithubRepo(["help", "not-a-verb"]);
+  expect(bogusHelp.exitCode).toBe(2);
+});
+
+test("Linear issue keys route to Linear even from a GitHub-backed repo unless --repo forces GitHub (GH-2446)", () => {
+  const routed = spawnTicketInGithubRepo(["get", "OPS-164"]);
+  expect(routed.exitCode).toBe(LINEAR_OFFLINE_GUARD_EXIT);
+  expect(routed.stderr).toContain("linear_offline_guard:");
+  expect(routed.stderr).not.toContain("not a GitHub issue identifier");
+  expect(routed.ghCalls).toBe("");
+
+  const forced = spawnTicketInGithubRepo([
+    "get",
+    "OPS-164",
+    "--repo",
+    "factory",
+  ]);
+  expect(forced.exitCode).toBe(1);
+  expect(forced.stderr).toContain("not a GitHub issue identifier");
+});
+
+test("GH-N shorthand resolves case-insensitively to the current GitHub repo (GH-2446)", () => {
+  for (const ref of ["GH-2426", "gh-2426"]) {
+    const result = spawnTicketInGithubRepo(["get", ref]);
+    expect(result.exitCode).toBe(1);
+    expect(result.ghCalls).toContain("repos/watt-mind/factory/issues/2426");
+  }
+});
+
+test("comment accepts --body and -b flags in addition to positional text (GH-2446)", () => {
+  expect(
+    parsePositionalArgs(["comment", "WM-123", "--body", "hello world"]),
+  ).toEqual(["WM-123"]);
+  expect(
+    parsePositionalArgs(["comment", "WM-123", "-b", "hello world"]),
+  ).toEqual(["WM-123"]);
+  expect(
+    parsePositionalArgs(["comment", "-b", "hello world", "WM-123"]),
+  ).toEqual(["WM-123"]);
+
+  const issueJson = JSON.stringify({
+    number: 2426,
+    node_id: "I_2426",
+    title: "comment test",
+    body: "",
+    state: "open",
+    html_url: "https://github.com/watt-mind/factory/issues/2426",
+    labels: [],
+    user: { login: "owner" },
+    author_association: "OWNER",
+  });
+  const projectJson = JSON.stringify({
+    data: {
+      repository: {
+        projectsV2: {
+          nodes: [
+            {
+              id: "P_1",
+              title: "Factory",
+              field: { id: "F_1", options: [{ id: "o_todo", name: "Todo" }] },
+            },
+          ],
+        },
+      },
+    },
+  });
+  for (const [flagArgs, expectedBody] of [
+    [["--body", "hello from body flag"], "hello from body flag"],
+    [["-b", "hello from short flag"], "hello from short flag"],
+  ]) {
+    const result = spawnTicketInGithubRepo(
+      ["comment", "GH-2426", ...flagArgs],
+      {
+        extraGhScript: [
+          'case "$*" in',
+          "  *graphql*)",
+          '    case "$input" in',
+          `      *FindRepoProject*) printf '%s\\n' '${projectJson}' ;;`,
+          `      *ProjectItems*) printf '%s\\n' '{"data":{"node":{"items":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}' ;;`,
+          `      *) printf '%s\\n' '{"data":{}}' ;;`,
+          "    esac ;;",
+          `  *issues/2426/comments*) printf '%s\\n' '{"id":1}' ;;`,
+          `  *issues/2426*) printf '%s\\n' '${issueJson}' ;;`,
+          `  *) printf '%s\\n' '{}' ;;`,
+          "esac",
+        ].join("\n"),
+      },
+    );
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("commented on watt-mind/factory#2426");
+    expect(result.ghCalls).toContain(
+      "repos/watt-mind/factory/issues/2426/comments",
+    );
+    expect(result.ghStdin).toContain(expectedBody);
+  }
+});
+
+test("verb aliases show/view -> get and create -> file work (GH-2446)", () => {
+  for (const alias of ["show", "view"]) {
+    const result = spawnTicketInGithubRepo([alias, "GH-2426"]);
+    expect(result.exitCode).toBe(1);
+    expect(result.ghCalls).toContain("repos/watt-mind/factory/issues/2426");
+  }
+
+  const createNoTitle = spawnTicketInGithubRepo(["create", "--body", "x"]);
+  expect(createNoTitle.exitCode).toBe(1);
+  expect(createNoTitle.stderr).toContain("usage: file --title");
+});
+
+test("file forwards --project, --parent, and --priority and validates --priority range (GH-2446)", async () => {
+  expect(
+    parsePositionalArgs([
+      "file",
+      "--team",
+      "WM",
+      "--title",
+      "t",
+      "--project",
+      "Factory",
+      "--parent",
+      "WM-10",
+      "--priority",
+      "2",
+    ]),
+  ).toEqual([]);
+
+  const { cp, calls, io } = fileHarness({ identifier: "WM-9", url: "u" });
+  await fileTicket(
+    cp,
+    {
+      team: "WM",
+      title: "t",
+      body: "b",
+      labels: [],
+      state: "Triage",
+      project: "Factory",
+      parent: "WM-10",
+      priority: 0,
+    },
+    io,
+  );
+  expect(calls[0]).toMatchObject({
+    team: "WM",
+    title: "t",
+    project: "Factory",
+    parent: "WM-10",
+    priority: 0,
+  });
+
+  for (const bad of ["5", "-1", "high", "2.5"]) {
+    const res = spawnTicketInGithubRepo([
+      "file",
+      "--team",
+      "WM",
+      "--title",
+      "t",
+      "--priority",
+      bad,
+    ]);
+    expect(res.exitCode).toBe(1);
+    expect(res.stderr).toContain("invalid --priority");
+    expect(res.ghCalls).toBe("");
+  }
+});
+
+test("unit helpers: isLinearIssueKey, parseGithubRemoteSlug, normalizeTicketRef GH-N, resolveControlPlaneTarget, formatHelp (GH-2446)", () => {
+  expect(isLinearIssueKey("OPS-164")).toBe(true);
+  expect(isLinearIssueKey("CLNT-9693")).toBe(true);
+  expect(isLinearIssueKey("GH-2426")).toBe(false);
+  expect(isLinearIssueKey("gh-2426")).toBe(false);
+  expect(isLinearIssueKey("watt-mind/factory#1")).toBe(false);
+  expect(isLinearIssueKey("123")).toBe(false);
+
+  expect(
+    parseGithubRemoteSlug("https://github.com/watt-mind/factory.git"),
+  ).toBe("watt-mind/factory");
+  expect(parseGithubRemoteSlug("git@github.com:watt-mind/factory.git")).toBe(
+    "watt-mind/factory",
+  );
+  expect(parseGithubRemoteSlug("ssh://git@github.com/acme/widget")).toBe(
+    "acme/widget",
+  );
+  expect(
+    parseGithubRemoteSlug("https://gitlab.com/acme/widget.git"),
+  ).toBeNull();
+
+  const repos = new Map([
+    [
+      "factory",
+      { name: "factory", path: "/srv/factory", github: "watt-mind/factory" },
+    ],
+  ]);
+  expect(
+    normalizeTicketRef("GH-2426", repos, {
+      cwd: "/srv/factory",
+      repoFlag: null,
+    }),
+  ).toBe("watt-mind/factory#2426");
+  expect(
+    normalizeTicketRef("gh-2426", repos, {
+      cwd: "/srv/factory/tools",
+      repoFlag: null,
+    }),
+  ).toBe("watt-mind/factory#2426");
+  expect(
+    normalizeTicketRef("GH-42", new Map(), {
+      cwd: os.tmpdir(),
+      repoFlag: null,
+      gitOrigin: "git@github.com:acme/widget.git",
+    }),
+  ).toBe("acme/widget#42");
+  expect(() =>
+    normalizeTicketRef("GH-42", new Map(), {
+      cwd: os.tmpdir(),
+      repoFlag: null,
+      gitOrigin: "",
+    }),
+  ).toThrow(/cannot resolve "GH-42"/);
+
+  expect(
+    resolveControlPlaneTarget({
+      ticketArg: "OPS-164",
+      cwd: "/srv/factory",
+      repos,
+      repoFlag: null,
+    }),
+  ).toEqual({ kind: "linear", repoName: null });
+  expect(
+    resolveControlPlaneTarget({
+      ticketArg: "OPS-164",
+      cwd: "/srv/factory",
+      repos,
+      repoFlag: "factory",
+    }),
+  ).toEqual({ kind: null, repoName: "factory" });
+
+  // controlPlaneMismatchWarning warns when a Linear key is used inside a
+  // control_plane: github repo without an explicit --repo override.
+  const mixedRepos = new Map([
+    [
+      "factory",
+      {
+        name: "factory",
+        path: "/srv/factory",
+        github: "watt-mind/factory",
+        controlPlane: "github",
+      },
+    ],
+    [
+      "legalease",
+      {
+        name: "legalease",
+        path: "/srv/legalease",
+        github: "watt-mind/legalease",
+        controlPlane: "linear",
+      },
+    ],
+  ]);
+  const mismatch = controlPlaneMismatchWarning({
+    ticketArg: "WM-1152",
+    cwd: "/srv/factory",
+    repos: mixedRepos,
+    repoFlag: null,
+  });
+  expect(mismatch).toContain("WM-1152");
+  expect(mismatch).toContain("control_plane: github");
+  expect(
+    controlPlaneMismatchWarning({
+      ticketArg: "WM-1152",
+      cwd: "/srv/factory",
+      repos: mixedRepos,
+      repoFlag: "factory",
+    }),
+  ).toBeNull();
+  expect(
+    controlPlaneMismatchWarning({
+      ticketArg: "GH-2486",
+      cwd: "/srv/factory",
+      repos: mixedRepos,
+      repoFlag: null,
+    }),
+  ).toBeNull();
+  expect(
+    controlPlaneMismatchWarning({
+      ticketArg: "WM-1152",
+      cwd: "/srv/legalease",
+      repos: mixedRepos,
+      repoFlag: null,
+    }),
+  ).toBeNull();
+
+  expect(formatHelp()).toContain("Usage: factory ticket");
+  expect(formatHelp("file")).toContain("--project");
+  expect(formatHelp("show")).toContain("factory ticket get");
+  expect(formatHelp("unknown-verb")).toBeNull();
+
+  // hasHelpFlag ignores --help / -h when consumed as a flag value or after --
+  expect(hasHelpFlag(["file", "--title", "--help"])).toBe(false);
+  expect(hasHelpFlag(["comment", "WM-1", "-b", "-h"])).toBe(false);
+  expect(hasHelpFlag(["comment", "WM-1", "--", "--help"])).toBe(false);
+  expect(hasHelpFlag(["file", "--title", "ok", "--help"])).toBe(true);
+  expect(hasHelpFlag(["comment", "-h"])).toBe(true);
+});
+
+test("file --team <KEY> from a GitHub-backed repo routes to Linear (GH-2446)", () => {
+  const result = spawnTicketInGithubRepo([
+    "file",
+    "--team",
+    "OPS",
+    "--title",
+    "Cross-tracker Linear issue",
+  ]);
+  expect(result.exitCode).toBe(LINEAR_OFFLINE_GUARD_EXIT);
+  expect(result.stderr).toContain("linear_offline_guard:");
+  expect(result.ghCalls).toBe("");
+});
+
+test("GH-N resolved via git remote fallback routes to GitHub even when policy defaults to Linear (GH-2446)", () => {
+  const root = realpathSync(
+    mkdtempSync(path.join(os.tmpdir(), "ticket-gh2446-git-origin-")),
+  );
+  const gitDir = path.join(root, "unregistered-repo");
+  const bin = path.join(root, "bin");
+  const ghLog = path.join(root, "gh.log");
+  const cliRoot = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+  );
+  try {
+    mkdirSync(path.join(root, "config"), { recursive: true });
+    mkdirSync(gitDir);
+    mkdirSync(bin);
+    Bun.spawnSync({
+      cmd: ["git", "init"],
+      cwd: gitDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    Bun.spawnSync({
+      cmd: ["git", "remote", "add", "origin", "git@github.com:acme/widget.git"],
+      cwd: gitDir,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    writeFileSync(
+      path.join(bin, "gh"),
+      [
+        "#!/bin/sh",
+        `printf '%s\\n' "$*" >> "${ghLog}"`,
+        'echo "stub gh: offline" >&2',
+        "exit 1",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    writeFileSync(
+      path.join(root, "config", "policy.yaml"),
+      "controlPlane:\n  kind: linear\n",
+    );
+    writeFileSync(path.join(root, "config", "repos.yaml"), "repos: []\n");
+    const env = { ...process.env, FACTORY_REPOS_ROOT: root, HOME: root };
+    env.PATH = `${bin}${path.delimiter}${env.PATH ?? ""}`;
+    for (const name of Object.keys(env)) {
+      if (
+        name === "LINEAR_API_KEY" ||
+        name === "GH_TOKEN" ||
+        name === "GITHUB_TOKEN" ||
+        name.startsWith("FACTORY_GH_APP_")
+      )
+        delete env[name];
+    }
+    const result = Bun.spawnSync({
+      cmd: ["bun", path.join(cliRoot, "tools", "ticket.mjs"), "get", "GH-42"],
+      cwd: gitDir,
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.toString()).not.toContain("linear_offline_guard:");
+    const ghCalls = existsSync(ghLog) ? readFileSync(ghLog, "utf8") : "";
+    expect(ghCalls).toContain("repos/acme/widget/issues/42");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------- list/search & file extensions (GH-2461) ---
+test("unit helpers: summarizeTicketForList, formatTicketList, parseListLimit, readBodyFile, resolveControlPlaneForList (GH-2461)", () => {
+  const sample = {
+    identifier: "CLNT-101",
+    title: "Fix tray icon",
+    state: { name: "In Progress" },
+    labels: [{ name: "type:bug" }, { name: "area:desktop" }],
+    assignee: { id: "u-1", name: "Laszlo" },
+    priority: 2,
+    url: "https://linear.app/watt-mind/issue/CLNT-101",
+  };
+  expect(summarizeTicketForList(sample)).toEqual({
+    identifier: "CLNT-101",
+    title: "Fix tray icon",
+    state: "In Progress",
+    labels: ["type:bug", "area:desktop"],
+    assignee: "Laszlo",
+    priority: 2,
+    url: "https://linear.app/watt-mind/issue/CLNT-101",
+  });
+  expect(formatTicketListLine(sample)).toBe(
+    "CLNT-101  [In Progress]  (type:bug, area:desktop)  Fix tray icon",
+  );
+  expect(
+    formatTicketListLine({
+      identifier: "WM-2",
+      title: "Plain",
+      state: { name: "Todo" },
+      labels: [],
+    }),
+  ).toBe("WM-2  [Todo]  Plain");
+  expect(formatTicketList([])).toBe("no matching tickets");
+
+  expect(parseListLimit(null)).toBe(50);
+  expect(parseListLimit("20")).toBe(20);
+  expect(parseListLimit("999")).toBe(250);
+  for (const bad of ["0", "-5", "abc", "1.5", ""]) {
+    let err;
+    try {
+      parseListLimit(bad);
+    } catch (e) {
+      err = e;
+    }
+    expect(err?.exitCode).toBe(2);
+    expect(err?.message).toContain("invalid --limit");
+  }
+
+  // readBodyFile: file, stdin ("-"), and error cases
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "ticket-bodyfile-"));
+  try {
+    const mdFile = path.join(tmp, "spec.md");
+    writeFileSync(mdFile, "## Spec\nLine 1\n");
+    expect(readBodyFile(mdFile)).toBe("## Spec\nLine 1\n");
+    expect(
+      readBodyFile("-", {
+        readFile: (fd) => (fd === 0 ? "from stdin" : ""),
+      }),
+    ).toBe("from stdin");
+    let missingErr;
+    try {
+      readBodyFile(path.join(tmp, "does-not-exist.md"));
+    } catch (e) {
+      missingErr = e;
+    }
+    expect(missingErr?.exitCode).toBe(2);
+    expect(missingErr?.message).toContain("cannot read --body-file");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // VALUE_FLAGS includes --state, --assignee, --body-file, --query, --limit
+  expect(
+    parsePositionalArgs([
+      "file",
+      "--team",
+      "CLNT",
+      "--title",
+      "T",
+      "--state",
+      "In Progress",
+      "--assignee",
+      "self",
+      "--body-file",
+      "spec.md",
+    ]),
+  ).toEqual([]);
+  expect(
+    parsePositionalArgs([
+      "search",
+      "desktop",
+      "--team",
+      "CLNT",
+      "--limit",
+      "10",
+      "--query",
+      "override",
+    ]),
+  ).toEqual(["desktop"]);
+  expect(hasHelpFlag(["file", "--body-file", "--help"])).toBe(false);
+  expect(hasHelpFlag(["list", "--query", "-h"])).toBe(false);
+
+  // resolveControlPlaneForList routes --team and Linear --parent to Linear from GitHub cwd
+  const repos = new Map([
+    [
+      "factory",
+      {
+        name: "factory",
+        path: "/srv/factory",
+        github: "watt-mind/factory",
+        controlPlane: "github",
+      },
+    ],
+  ]);
+  expect(
+    resolveControlPlaneForList({
+      cwd: "/srv/factory",
+      repos,
+      repoFlag: null,
+      team: "CLNT",
+      parent: null,
+    }),
+  ).toEqual({ kind: "linear", repoName: null });
+  expect(
+    resolveControlPlaneForList({
+      cwd: "/srv/factory",
+      repos,
+      repoFlag: null,
+      team: null,
+      parent: "CLNT-9210",
+    }),
+  ).toEqual({ kind: "linear", repoName: null });
+  expect(
+    resolveControlPlaneForList({
+      cwd: "/srv/factory",
+      repos,
+      repoFlag: "factory",
+      team: "CLNT",
+      parent: null,
+    }),
+  ).toEqual({ kind: null, repoName: "factory" });
+});
+
+test("memoryControlPlane supports list() filters and file() assignee/state/parent (GH-2461)", async () => {
+  const cp = memoryControlPlane({
+    labels: [
+      { id: "l-bug", name: "type:bug" },
+      { id: "l-ready", name: "ai:agent-ready" },
+    ],
+  });
+  await cp.file({
+    team: "WM",
+    title: "Desktop sub-issue",
+    body: "Details about tray",
+    labels: ["type:bug"],
+    state: "In Progress",
+    assignee: "self",
+    parent: "WM-100",
+    project: "Factory",
+  });
+  await cp.file({
+    team: "WM",
+    title: "Closed item",
+    state: "Done",
+    assignee: "Bob",
+  });
+
+  expect((await cp.list({ team: "WM" })).map((t) => t.title)).toEqual([
+    "Desktop sub-issue",
+  ]);
+  expect(
+    (await cp.list({ team: "WM", allStates: true })).map((t) => t.title),
+  ).toEqual(["Desktop sub-issue", "Closed item"]);
+  expect(
+    (await cp.list({ team: "WM", parent: "WM-100", assignee: "@me" })).map(
+      (t) => t.title,
+    ),
+  ).toEqual(["Desktop sub-issue"]);
+  expect(
+    (await cp.list({ team: "WM", query: "tray", labels: ["type:bug"] })).map(
+      (t) => t.title,
+    ),
+  ).toEqual(["Desktop sub-issue"]);
+});
+
+test("help output documents list/search and new file flags (GH-2461)", () => {
+  expect(formatHelp()).toContain("list (search)");
+  for (const args of [
+    ["list", "--help"],
+    ["search", "--help"],
+    ["help", "list"],
+  ]) {
+    const res = spawnTicketInGithubRepo(args);
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toContain("--team");
+    expect(res.stdout).toContain("--parent");
+    expect(res.stdout).toContain("--all-states");
+    expect(res.stdout).toContain("--assignee");
+    expect(res.stdout).toContain("--limit");
+  }
+  const fileHelp = spawnTicketInGithubRepo(["file", "--help"]);
+  expect(fileHelp.exitCode).toBe(0);
+  expect(fileHelp.stdout).toContain("--state");
+  expect(fileHelp.stdout).toContain("--assignee");
+  expect(fileHelp.stdout).toContain("--body-file");
+});
+
+test("CLI list/search routes --team and --parent to Linear and queries GitHub in-repo (GH-2461)", () => {
+  // --team CLNT routes to Linear even from GitHub repo
+  const linearTeam = spawnTicketInGithubRepo(["list", "--team", "CLNT"]);
+  expect(linearTeam.exitCode).toBe(LINEAR_OFFLINE_GUARD_EXIT);
+  expect(linearTeam.stderr).toContain("linear_offline_guard:");
+  expect(linearTeam.ghCalls).toBe("");
+
+  // --parent CLNT-9210 routes to Linear even from GitHub repo
+  const linearParent = spawnTicketInGithubRepo([
+    "list",
+    "--parent",
+    "CLNT-9210",
+  ]);
+  expect(linearParent.exitCode).toBe(LINEAR_OFFLINE_GUARD_EXIT);
+  expect(linearParent.stderr).toContain("linear_offline_guard:");
+  expect(linearParent.ghCalls).toBe("");
+
+  // Negative validation: conflicting flags and bad --limit exit 2
+  expect(
+    spawnTicketInGithubRepo(["list", "--open", "--all-states"]).exitCode,
+  ).toBe(2);
+  expect(
+    spawnTicketInGithubRepo(["list", "--state", "Todo", "--all-states"])
+      .exitCode,
+  ).toBe(2);
+  expect(spawnTicketInGithubRepo(["list", "--limit", "0"]).exitCode).toBe(2);
+
+  // GitHub list & search --json end-to-end against stub gh
+  const issuesJson = JSON.stringify([
+    {
+      id: 1,
+      node_id: "I_1",
+      number: 42,
+      title: "Desktop tray bug",
+      body: "Repro steps",
+      html_url: "https://github.com/watt-mind/factory/issues/42",
+      state: "open",
+      assignee: { id: 7, login: "hdkiller" },
+      labels: [{ id: 1, name: "type:bug" }],
+      created_at: "2026-10-01T00:00:00Z",
+    },
+    {
+      id: 2,
+      node_id: "I_2",
+      number: 43,
+      title: "Unrelated task",
+      body: "Other work",
+      html_url: "https://github.com/watt-mind/factory/issues/43",
+      state: "open",
+      assignee: null,
+      labels: [],
+      created_at: "2026-10-02T00:00:00Z",
+    },
+  ]);
+  const projectJson = JSON.stringify({
+    data: {
+      repository: {
+        projectsV2: {
+          nodes: [
+            {
+              id: "P_1",
+              title: "Factory",
+              field: {
+                id: "F_1",
+                options: [
+                  { id: "o_todo", name: "Todo" },
+                  { id: "o_prog", name: "In Progress" },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    },
+  });
+  const itemsJson = JSON.stringify({
+    data: {
+      node: {
+        items: {
+          nodes: [
+            {
+              id: "PI_42",
+              content: {
+                id: "I_1",
+                number: 42,
+                repository: { nameWithOwner: "watt-mind/factory" },
+              },
+              fieldValueByName: { name: "In Progress" },
+            },
+          ],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        },
+      },
+    },
+  });
+  const extraGhScript = [
+    'case "$*" in',
+    "  *graphql*)",
+    '    case "$input" in',
+    `      *FindRepoProject*) printf '%s\\n' '${projectJson}' ;;`,
+    `      *ProjectItems*) printf '%s\\n' '${itemsJson}' ;;`,
+    `      *) printf '%s\\n' '{"data":{}}' ;;`,
+    "    esac ;;",
+    `  *repos/watt-mind/factory/issues*) printf '%s\\n' '${issuesJson}' ;;`,
+    `  *) printf '%s\\n' '{}' ;;`,
+    "esac",
+  ].join("\n");
+
+  const textRes = spawnTicketInGithubRepo(["search", "desktop"], {
+    extraGhScript,
+  });
+  expect(textRes.stderr).toBe("");
+  expect(textRes.exitCode).toBe(0);
+  expect(textRes.stdout.trim()).toBe(
+    "watt-mind/factory#42  [In Progress]  (type:bug)  Desktop tray bug",
+  );
+
+  const jsonRes = spawnTicketInGithubRepo(
+    ["list", "--query", "desktop", "--json"],
+    { extraGhScript },
+  );
+  expect(jsonRes.stderr).toBe("");
+  expect(jsonRes.exitCode).toBe(0);
+  expect(JSON.parse(jsonRes.stdout)).toEqual([
+    {
+      identifier: "watt-mind/factory#42",
+      title: "Desktop tray bug",
+      state: "In Progress",
+      labels: ["type:bug"],
+      assignee: "hdkiller",
+      priority: null,
+      url: "https://github.com/watt-mind/factory/issues/42",
+    },
+  ]);
+});
+
+test("CLI file validates --body-file / --body / --todo / --state conflicts and forwards --assignee (GH-2461)", async () => {
+  // Forward assignee through fileTicket
+  const { cp, calls, io } = fileHarness({ identifier: "WM-12", url: "u" });
+  await fileTicket(
+    cp,
+    {
+      team: "WM",
+      title: "Assigned",
+      body: "Body from file",
+      labels: [],
+      state: "In Progress",
+      assignee: "self",
+    },
+    io,
+  );
+  expect(calls[0]).toMatchObject({
+    team: "WM",
+    title: "Assigned",
+    body: "Body from file",
+    state: "In Progress",
+    assignee: "self",
+  });
+
+  // Negative CLI tests: conflicting flags and missing body-file exit 2
+  const conflictBody = spawnTicketInGithubRepo([
+    "file",
+    "--title",
+    "T",
+    "--body",
+    "a",
+    "--body-file",
+    "b.md",
+  ]);
+  expect(conflictBody.exitCode).toBe(2);
+  expect(conflictBody.stderr).toContain(
+    "cannot combine --body and --body-file",
+  );
+
+  const conflictState = spawnTicketInGithubRepo([
+    "file",
+    "--title",
+    "T",
+    "--todo",
+    "--state",
+    "In Progress",
+  ]);
+  expect(conflictState.exitCode).toBe(2);
+  expect(conflictState.stderr).toContain("cannot combine --todo and --state");
+
+  const missingFile = spawnTicketInGithubRepo([
+    "file",
+    "--title",
+    "T",
+    "--body-file",
+    "/nonexistent/path/ticket-body.md",
+  ]);
+  expect(missingFile.exitCode).toBe(2);
+  expect(missingFile.stderr).toContain("cannot read --body-file");
+
+  // Positive CLI test: --body-file + --state + --assignee against stub gh
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "ticket-gh2461-file-"));
+  try {
+    const bodyPath = path.join(tmp, "body.md");
+    writeFileSync(bodyPath, "## Problem\nFrom markdown file\n");
+    const projectJson = JSON.stringify({
+      data: {
+        repository: {
+          projectsV2: {
+            nodes: [
+              {
+                id: "P_1",
+                title: "Factory",
+                field: {
+                  id: "F_1",
+                  options: [
+                    { id: "o_triage", name: "Triage" },
+                    { id: "o_prog", name: "In Progress" },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+    const res = spawnTicketInGithubRepo(
+      [
+        "file",
+        "--title",
+        "Body file test",
+        "--body-file",
+        bodyPath,
+        "--state",
+        "In Progress",
+        "--assignee",
+        "self",
+      ],
+      {
+        extraGhScript: [
+          'case "$*" in',
+          "  *graphql*)",
+          '    case "$input" in',
+          `      *FindRepoProject*) printf '%s\\n' '${projectJson}' ;;`,
+          `      *ProjectItems*) printf '%s\\n' '{"data":{"node":{"items":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}' ;;`,
+          `      *AddProjectItem*) printf '%s\\n' '{"data":{"addProjectV2ItemById":{"item":{"id":"PI_99"}}}}' ;;`,
+          `      *SetProjectStatus*) printf '%s\\n' '{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PI_99"}}}}' ;;`,
+          `      *) printf '%s\\n' '{"data":{}}' ;;`,
+          "    esac ;;",
+          `  *" user"*) printf '%s\\n' '{"id":7,"login":"hdkiller"}' ;;`,
+          `  *labels*) printf '%s\\n' '[{"id":1,"name":"source:agent"}]' ;;`,
+          `  *issues*) printf '%s\\n' '{"number":99,"node_id":"I_99","html_url":"https://github.com/watt-mind/factory/issues/99"}' ;;`,
+          `  *) printf '%s\\n' '{}' ;;`,
+          "esac",
+        ].join("\n"),
+      },
+    );
+    expect(res.stderr).toBe("");
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toContain("filed watt-mind/factory#99 in In Progress");
+    expect(res.ghStdin).toContain("From markdown file");
+    expect(res.ghStdin).toContain('"assignees":["hdkiller"]');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("claimTicket records model attribution comment only when --model is given and claim succeeds (GH-2498)", async () => {
+  const comments = [];
+  const cp = {
+    async claim(key, { harness }) {
+      return { ok: true, identifier: key, assignee: "Laszlo Racz", harness };
+    },
+    async comment(key, body) {
+      comments.push([key, body]);
+    },
+  };
+
+  const withModel = await claimTicket(cp, "CLNT-9354", {
+    harness: "antigravity",
+    model: "gemini-4-neon",
+  });
+  expect(withModel).toMatchObject({
+    ok: true,
+    harness: "antigravity",
+    model: "gemini-4-neon",
+  });
+  expect(comments).toEqual([
+    ["CLNT-9354", "Claimed by antigravity (gemini-4-neon)"],
+  ]);
+
+  comments.length = 0;
+  const withoutModel = await claimTicket(cp, "CLNT-9355", { harness: "codex" });
+  expect(withoutModel.ok).toBe(true);
+  expect(comments).toEqual([]);
+
+  const lostCp = {
+    async claim(key) {
+      return { ok: false, identifier: key, assignee: "Other Agent" };
+    },
+    async comment(key, body) {
+      comments.push([key, body]);
+    },
+  };
+  const lost = await claimTicket(lostCp, "CLNT-9356", {
+    harness: "claude",
+    model: "claude-opus-4-6",
+  });
+  expect(lost.ok).toBe(false);
+  expect(comments).toEqual([]);
+});
+
+test("verificationCheckMessages enforces shared verification contract before ai:agent-ready promotion (GH-2500)", () => {
+  expect(
+    verificationCheckMessages({
+      description:
+        "## Verification Command\n`bun test tools/ticket.test.mjs`\n",
+    }),
+  ).toEqual([]);
+
+  expect(
+    verificationCheckMessages({
+      description: `## Manual Verification
+- **Setup:** Staging env with demo user
+- **Steps:** Open /billing and click Export
+- **Pass criteria:** CSV downloads with current month rows
+- **Evidence:** Screenshot of downloaded CSV attached`,
+    }),
+  ).toEqual([]);
+
+  const embedded = verificationCheckMessages({
+    description:
+      "## Acceptance Criteria\n- [ ] `bun test tools/ticket.test.mjs` passes\n",
+  });
+  expect(embedded).toHaveLength(1);
+  expect(embedded[0]).toContain(
+    "embedded outside a supported verification section",
+  );
+
+  const generic = verificationCheckMessages({
+    description: "## Verification Command\n`git diff --check`\n",
+  });
+  expect(generic).toHaveLength(1);
+  expect(generic[0]).toContain("generic or vague substitute");
+
+  const incomplete = verificationCheckMessages({
+    description: "## Manual Verification\n- **Setup:** Local dev server\n",
+  });
+  expect(incomplete).toHaveLength(1);
+  expect(incomplete[0]).toContain("Incomplete Manual Verification");
 });

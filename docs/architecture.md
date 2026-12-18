@@ -203,5 +203,5 @@ The tracker-neutral verb contract and the agent operating protocol live in [`pro
 - [`protocol.md`](protocol.md) — tracker-neutral operating protocol and ControlPlane adapter contract
 - [`README.md`](../README.md) — how to run it
 - [`SETUP.md`](../SETUP.md) — first-time setup and known gaps
-- [`project-conventions.md`](./project-conventions.md) — portable quality baseline, `PC-01`…`PC-23` audit, `W-1`…`W-13` worktree spec
+- [`project-conventions.md`](./project-conventions.md) — portable quality baseline, `PC-01`…`PC-24` audit, `W-1`…`W-13` worktree spec
 - [`code-security.md`](./code-security.md) — SAST, secret scanning, and Git hook security baseline

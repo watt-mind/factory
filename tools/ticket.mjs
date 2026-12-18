@@ -92,6 +92,7 @@ import {
 } from "../lib/control-plane/labels.mjs";
 import {
   parseOwnedPaths,
+  parseVerificationSpec,
   ownedPathsClosureGaps,
   readPinManifestRequirements,
   formatOwnedPathClosureGaps,
@@ -310,7 +311,19 @@ export async function unclaimTicket(cp, key) {
  */
 export async function fileTicket(
   cp,
-  { team, title, body, labels, state, projectId, dedupeKey },
+  {
+    team,
+    title,
+    body,
+    labels,
+    state,
+    projectId,
+    project,
+    parent,
+    priority,
+    assignee,
+    dedupeKey,
+  },
   { emit = out, setExitCode = (code) => (process.exitCode = code) } = {},
 ) {
   const key = typeof dedupeKey === "string" ? dedupeKey.trim() : "";
@@ -321,6 +334,10 @@ export async function fileTicket(
     labels,
     state,
     projectId,
+    ...(project ? { project } : {}),
+    ...(parent ? { parent } : {}),
+    ...(priority !== undefined && priority !== null ? { priority } : {}),
+    ...(assignee ? { assignee } : {}),
     ...(key ? { dedupeKey: key, matchTitle: true } : {}),
   });
   const warnings = Array.isArray(created.warnings)
@@ -883,11 +900,73 @@ function configuredGithubTicketRef(ticketArg, registry) {
   return null;
 }
 
+/** GitHub shorthand (`GH-2426`, case-insensitive) for the current GitHub repo. */
+const GH_SHORTHAND = /^GH-(\d+)$/i;
+
+/** A Linear issue key: team prefix, dash, number (`CLNT-616`, `WM-1007`). */
+const LINEAR_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
+
+/** True when `ticketArg` looks like a Linear issue key (and not `GH-<N>`). */
+export function isLinearIssueKey(ticketArg) {
+  if (typeof ticketArg !== "string") return false;
+  const trimmed = ticketArg.trim();
+  return LINEAR_KEY.test(trimmed) && !GH_SHORTHAND.test(trimmed);
+}
+
+/** Extract `owner/repo` from a GitHub git remote URL, or null. */
+export function parseGithubRemoteSlug(remoteUrl) {
+  if (typeof remoteUrl !== "string") return null;
+  const trimmed = remoteUrl.trim();
+  const match =
+    /^(?:https?:\/\/(?:[^/@]+@)?github\.com\/|ssh:\/\/(?:[^/@]+@)?github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?\/?$/i.exec(
+      trimmed,
+    );
+  return match ? match[1] : null;
+}
+
+function githubSlugFromGitRemote(cwd) {
+  const proc = Bun.spawnSync({
+    cmd: ["git", "remote", "get-url", "origin"],
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (proc.exitCode !== 0) return null;
+  return parseGithubRemoteSlug(proc.stdout.toString());
+}
+
 /** Return the full GitHub slug, or reject a miss before fallback routing. */
-export function normalizeTicketRef(ticketArg, repos) {
+export function normalizeTicketRef(
+  ticketArg,
+  repos,
+  { cwd = process.cwd(), repoFlag = flag("repo"), gitOrigin } = {},
+) {
   // Same registry `controlPlane()` binds to, so the ref that passes here is
   // the ref the adapter is built for.
   const registry = repos ?? getRepos(instanceConfigRoot());
+  if (typeof ticketArg === "string") {
+    const ghShort = GH_SHORTHAND.exec(ticketArg.trim());
+    if (ghShort) {
+      const number = ghShort[1];
+      let slug = null;
+      const repoName = resolveRepoName({ cwd, repos: registry, repoFlag });
+      if (repoName) slug = registry.get(repoName)?.github ?? null;
+      if (!slug) {
+        slug =
+          gitOrigin !== undefined
+            ? parseGithubRemoteSlug(gitOrigin)
+            : githubSlugFromGitRemote(cwd);
+      }
+      if (!slug) {
+        const err = new Error(
+          `cannot resolve ${JSON.stringify(ticketArg)}: not inside a configured GitHub repository and no GitHub git origin found; pass <owner>/<repo>#${number} or --repo <name>`,
+        );
+        err.exitCode = 2;
+        throw err;
+      }
+      return `${slug}#${number}`;
+    }
+  }
   const ref = configuredGithubTicketRef(ticketArg, registry);
   if (ref) return ref.identifier;
   if (typeof ticketArg === "string" && /^[^#\s]+#[0-9]+$/.test(ticketArg)) {
@@ -898,6 +977,63 @@ export function normalizeTicketRef(ticketArg, repos) {
     throw err;
   }
   return ticketArg;
+}
+
+const FULL_GITHUB_REF = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([0-9]+)$/;
+
+/**
+ * Resolve the control-plane target for a ticket verb.
+ *
+ * A Linear-shaped key (`OPS-164`, `CLNT-9693`, excluding `GH-<N>`) routes to
+ * the Linear plane even when cwd is inside a GitHub-backed repository, unless
+ * an explicit `--repo` forces that repository's plane. Conversely, an explicit
+ * `owner/repo#N` ref (including resolved `GH-<N>` shorthand) routes to GitHub
+ * even when `policy.yaml` or cwd defaults to Linear.
+ */
+export function resolveControlPlaneTarget({
+  ticketArg,
+  cwd = process.cwd(),
+  repos,
+  repoFlag = flag("repo"),
+} = {}) {
+  if (!repoFlag && isLinearIssueKey(ticketArg)) {
+    return { kind: "linear", repoName: null };
+  }
+  let repoName = null;
+  try {
+    repoName = resolveRepoName({ cwd, repos, repoFlag });
+  } catch (err) {
+    // An explicit bad --repo is the operator's mistake; surface it.
+    if (repoFlag) throw err;
+  }
+  if (!repoName) {
+    try {
+      repoName = resolveRepoNameFromTicket(ticketArg, repos);
+    } catch {
+      // registry unreadable — same fallback as before
+    }
+  }
+  if (
+    !repoFlag &&
+    typeof ticketArg === "string" &&
+    FULL_GITHUB_REF.test(ticketArg.trim())
+  ) {
+    const matched = repoName ? repos?.get?.(repoName) : null;
+    if (!matched || matched.controlPlane !== "github") {
+      let ticketRepoName = null;
+      try {
+        ticketRepoName = resolveRepoNameFromTicket(ticketArg, repos);
+      } catch {
+        // registry unreadable — fall through to bare GitHub plane
+      }
+      const ticketRepo = ticketRepoName ? repos?.get?.(ticketRepoName) : null;
+      if (ticketRepo?.controlPlane === "github") {
+        return { kind: null, repoName: ticketRepoName };
+      }
+      return { kind: "github", repoName: null };
+    }
+  }
+  return { kind: null, repoName };
 }
 
 /**
@@ -922,9 +1058,78 @@ export function resolveRepoNameForFile({
   );
 }
 
+/**
+ * Resolve the control-plane target for `list` / `search`.
+ *
+ * Explicit `--repo` wins. Otherwise an explicit `--team` (when it doesn't
+ * match a GitHub-backed cwd repo's team) or a Linear-shaped `--parent` key
+ * routes to Linear even from a GitHub-backed repo checkout, matching `file`.
+ */
+export function resolveControlPlaneForList({
+  cwd = process.cwd(),
+  repos,
+  repoFlag = flag("repo"),
+  team = flag("team"),
+  parent = flag("parent"),
+} = {}) {
+  if (repoFlag) {
+    const repoName = resolveRepoName({ cwd, repos, repoFlag });
+    return { kind: null, repoName };
+  }
+  const cwdRepoName = resolveRepoName({ cwd, repos, repoFlag: undefined });
+  if (team) {
+    const cwdRepo = cwdRepoName ? repos?.get?.(cwdRepoName) : null;
+    const matchesGithubTeam =
+      cwdRepo?.controlPlane === "github" &&
+      typeof cwdRepo.team === "string" &&
+      cwdRepo.team.toUpperCase() === String(team).toUpperCase();
+    if (!matchesGithubTeam) {
+      return { kind: "linear", repoName: null };
+    }
+  }
+  if (parent && isLinearIssueKey(parent)) {
+    return { kind: "linear", repoName: null };
+  }
+  return { kind: null, repoName: cwdRepoName };
+}
+
+const warnedMismatches = new Set();
+
+/**
+ * Warn when a Linear issue key is used from inside a repository configured
+ * with `control_plane: github` (without an explicit `--repo` override).
+ * Returns the warning text or `null`.
+ */
+export function controlPlaneMismatchWarning({
+  ticketArg,
+  cwd = process.cwd(),
+  repos,
+  repoFlag = flag("repo"),
+} = {}) {
+  if (repoFlag || !isLinearIssueKey(ticketArg)) return null;
+  let cwdRepoName;
+  try {
+    cwdRepoName = resolveRepoName({ cwd, repos, repoFlag: undefined });
+  } catch {
+    return null;
+  }
+  const cwdRepo = cwdRepoName ? repos?.get?.(cwdRepoName) : null;
+  if (cwdRepo?.controlPlane !== "github") return null;
+  const key = String(ticketArg).trim();
+  return (
+    `warning: ${key} is a Linear key, but repo "${cwdRepo.name}" uses control_plane: github ` +
+    `(PR "Fixes ${key}" will not auto-close on GitHub and queue visibility is split).`
+  );
+}
+
 function controlPlane(
   ticketArg = positional[0],
-  { forFile = false, team = flag("team") } = {},
+  {
+    forFile = false,
+    forList = false,
+    team = flag("team"),
+    parent = flag("parent"),
+  } = {},
 ) {
   // All ticket verbs act on instance-local state. Resolve this before looking
   // at cwd or the identifier so a missing runner config is an explicit refusal
@@ -933,31 +1138,118 @@ function controlPlane(
   const repos = getRepos(root);
   // Absent a resolvable repo, fall back to the workspace default exactly as
   // before — a CLI run from /tmp must still work.
-  let repoName = null;
   if (forFile) {
-    repoName = resolveRepoNameForFile({ repos });
+    const repoFlag = flag("repo");
+    const fromFlag = flag("from");
+    const fromRepo = fromFlag
+      ? resolveRepoNameFromTicket(fromFlag, repos)
+      : null;
+    const repoName = resolveRepoNameForFile({ repos, repoFlag, fromFlag });
+    if (team && !repoFlag && !fromRepo) {
+      const cwdRepo = repoName ? repos.get(repoName) : null;
+      const matchesGithubTeam =
+        cwdRepo?.controlPlane === "github" &&
+        typeof cwdRepo.team === "string" &&
+        cwdRepo.team.toUpperCase() === String(team).toUpperCase();
+      if (!matchesGithubTeam) {
+        return loadControlPlane({ root, kind: "linear" });
+      }
+    }
     if (repoName) return loadControlPlane({ root, repoName });
     // An explicit --team is the Linear route and needs no repository; refuse
     // only when nothing at all says where the finding belongs.
-    if (team) return loadControlPlane({ root });
+    if (team) return loadControlPlane({ root, kind: "linear" });
     throw new Error(
       "file cannot resolve a control plane outside a configured repository; pass --repo <name> or --from <owner/repo#N> (or --team <KEY> for a Linear team)",
     );
   }
-  try {
-    repoName = resolveRepoName({ repos });
-  } catch (err) {
-    // An explicit bad --repo is the operator's mistake; surface it.
-    if (flag("repo")) throw err;
+  if (forList) {
+    const { kind, repoName } = resolveControlPlaneForList({
+      repos,
+      repoFlag: flag("repo"),
+      team,
+      parent,
+    });
+    if (kind) return loadControlPlane({ root, kind });
+    return loadControlPlane(repoName ? { root, repoName } : { root });
   }
-  if (!repoName) {
-    try {
-      repoName = resolveRepoNameFromTicket(ticketArg, repos);
-    } catch {
-      // registry unreadable — same fallback as before
-    }
+  const { kind, repoName } = resolveControlPlaneTarget({ ticketArg, repos });
+  const mismatch = controlPlaneMismatchWarning({
+    ticketArg,
+    repos,
+    repoFlag: flag("repo"),
+  });
+  if (mismatch && !warnedMismatches.has(mismatch)) {
+    warnedMismatches.add(mismatch);
+    process.stderr.write(`${mismatch}\n`);
   }
+  if (kind) return loadControlPlane({ root, kind });
   return loadControlPlane(repoName ? { root, repoName } : { root });
+}
+
+/** Normalized JSON summary shape for `factory ticket list --json`. */
+export function summarizeTicketForList(ticket) {
+  const labels = Array.isArray(ticket.labels)
+    ? ticket.labels.map((l) => (typeof l === "string" ? l : l.name))
+    : (ticket.labels?.nodes ?? []).map((l) => l.name);
+  return {
+    identifier: ticket.identifier,
+    title: ticket.title,
+    state: ticket.state?.name ?? null,
+    labels,
+    assignee: ticket.assignee?.name ?? null,
+    priority: ticket.priority ?? null,
+    url: ticket.url ?? "",
+  };
+}
+
+/** One-line-per-ticket human rendering for `factory ticket list`. */
+export function formatTicketListLine(ticket) {
+  const item = summarizeTicketForList(ticket);
+  const state = item.state ?? "?";
+  const labelsPart = item.labels.length ? `  (${item.labels.join(", ")})` : "";
+  return `${item.identifier}  [${state}]${labelsPart}  ${item.title}`;
+}
+
+export function formatTicketList(tickets) {
+  if (!tickets.length) return "no matching tickets";
+  return tickets.map(formatTicketListLine).join("\n");
+}
+
+/** Validate and clamp `--limit <N>` for `list` (default 50, max 250). */
+export function parseListLimit(
+  rawLimit,
+  { defaultLimit = 50, maxLimit = 250 } = {},
+) {
+  if (rawLimit === null || rawLimit === undefined) return defaultLimit;
+  const trimmed = String(rawLimit).trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) {
+    const err = new Error(
+      `invalid --limit ${JSON.stringify(rawLimit)}: expected a positive integer (1-${maxLimit})`,
+    );
+    err.exitCode = 2;
+    throw err;
+  }
+  return Math.min(Number(trimmed), maxLimit);
+}
+
+/** Read markdown body from a file path or `-` (stdin) for `file --body-file`. */
+export function readBodyFile(filePath, { readFile = readFileSync } = {}) {
+  if (typeof filePath !== "string" || !filePath.trim()) {
+    const err = new Error("--body-file requires a file path (or - for stdin)");
+    err.exitCode = 2;
+    throw err;
+  }
+  const target = filePath.trim();
+  try {
+    return target === "-" ? readFile(0, "utf8") : readFile(target, "utf8");
+  } catch (cause) {
+    const err = new Error(
+      `cannot read --body-file ${JSON.stringify(target)}: ${cause?.message ?? cause}`,
+    );
+    err.exitCode = 2;
+    throw err;
+  }
 }
 
 /** Compact ticket rendering — the fields the protocol actually acts on. */
@@ -1035,6 +1327,15 @@ export function closureCheckMessages(issue) {
     pinManifestRequirements: requirements,
   });
   return formatOwnedPathClosureGaps(gaps);
+}
+
+/**
+ * Validate verification readiness before adding `ai:agent-ready`, using the
+ * exact same parser/contract as `label-guard.mjs` and dispatch/handoff.
+ */
+export function verificationCheckMessages(issue) {
+  const spec = parseVerificationSpec(issue?.description ?? "");
+  return spec.ok ? [] : [spec.diagnostic];
 }
 
 const GIT_SHA_PATTERN = /^[0-9a-f]{7,40}$/i;
@@ -1174,9 +1475,6 @@ export function doneCheckMessages({
   return errors;
 }
 
-/** A Linear issue key: team prefix, dash, number (`CLNT-616`, `WM-1007`). */
-const LINEAR_KEY = /^[A-Z][A-Z0-9]*-\d+$/;
-
 /**
  * Build the tracker-native escape-hatch mutation for `detail --replace`.
  *
@@ -1228,22 +1526,34 @@ const VALUE_FLAGS = new Set([
   "add",
   "agent",
   "area",
+  "assignee",
   "body",
+  "body-file",
   "comment",
   "dedupe-key",
   "from",
   "label",
+  "limit",
   "merge-sha",
+  "model",
+  "minutes",
+  "parent",
   "pr",
+  "priority",
   "project",
+  "query",
   "remove",
   "repo",
   "source",
+  "state",
   "team",
   "title",
   "type",
   "var",
 ]);
+
+const SHORT_VALUE_FLAGS = new Set(["b"]);
+const SHORT_BOOL_FLAGS = new Set(["h"]);
 
 const BODY_VERBS = new Set(["answer", "comment", "detail"]);
 
@@ -1280,32 +1590,400 @@ export function parsePositionalArgs(argv) {
       if (VALUE_FLAGS.has(arg.slice(2))) i += 1;
       continue;
     }
+    if (arg.startsWith("-") && arg.length === 2) {
+      const shortName = arg.slice(1);
+      if (SHORT_VALUE_FLAGS.has(shortName)) {
+        i += 1;
+        continue;
+      }
+      if (SHORT_BOOL_FLAGS.has(shortName)) continue;
+    }
     positional.push(arg);
   }
   return positional;
 }
 
+function optionTokens(args) {
+  const end = args.indexOf("--");
+  return end === -1 ? args : args.slice(0, end);
+}
+
 const argv = process.argv.slice(2);
+const optArgv = optionTokens(argv);
 const verb = argv[0];
 const positional = parsePositionalArgs(argv);
 const flag = (name, dflt = null) => {
-  const i = argv.indexOf(`--${name}`);
-  return i === -1 ? dflt : argv[i + 1];
+  const i = optArgv.indexOf(`--${name}`);
+  return i === -1 ? dflt : (optArgv[i + 1] ?? dflt);
+};
+const shortFlag = (ch, dflt = null) => {
+  const i = optArgv.indexOf(`-${ch}`);
+  return i === -1 ? dflt : (optArgv[i + 1] ?? dflt);
 };
 const flagAll = (name) =>
-  argv
-    .flatMap((a, i) => (a === `--${name}` ? [argv[i + 1]] : []))
+  optArgv
+    .flatMap((a, i) => (a === `--${name}` ? [optArgv[i + 1]] : []))
     .filter(Boolean);
-const has = (name) => argv.includes(`--${name}`);
+const has = (name) => optArgv.includes(`--${name}`);
+export function hasHelpFlag(args = argv) {
+  const tokens = optionTokens(args);
+  for (let i = 1; i < tokens.length; i += 1) {
+    const arg = tokens[i];
+    if (arg === "--help" || arg === "-h") return true;
+    if (arg.startsWith("--")) {
+      if (VALUE_FLAGS.has(arg.slice(2))) i += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg.length === 2) {
+      if (SHORT_VALUE_FLAGS.has(arg.slice(1))) i += 1;
+    }
+  }
+  return false;
+}
 const JSON_OUT = has("json");
 const out = (obj, text) =>
   console.log(JSON_OUT ? JSON.stringify(obj, null, 2) : text);
+
+const VERB_ALIASES = {
+  show: "get",
+  view: "get",
+  create: "file",
+  label: "labels",
+  search: "list",
+};
+
+const VERB_HELP = {
+  get: {
+    aliases: ["show", "view"],
+    summary: "Show ticket state, assignee, labels, URL, and description",
+    usage: "factory ticket get <ISSUE-ID> [--repo <name>] [--json]",
+    flags: [
+      "--repo <name>   Force a configured repository's control plane",
+      "--json          Print raw JSON output",
+    ],
+    examples: [
+      "factory ticket get CLNT-616",
+      "factory ticket get GH-2426",
+      "factory ticket show watt-mind/factory#2426",
+    ],
+  },
+  comments: {
+    summary: "List comments on a ticket",
+    usage: "factory ticket comments <ISSUE-ID> [--repo <name>] [--json]",
+    flags: [
+      "--repo <name>   Force a configured repository's control plane",
+      "--json          Print raw JSON output",
+    ],
+    examples: [
+      "factory ticket comments CLNT-616",
+      "factory ticket comments GH-2426",
+    ],
+  },
+  claim: {
+    summary: "Claim a ticket (In Progress, assign, swap claim labels)",
+    usage:
+      "factory ticket claim <ISSUE-ID> [--agent <claude|codex|gemini|antigravity|agy|cursor|pi>] [--model <model>] [--repo <name>] [--json]",
+    flags: [
+      "--agent <name>  Agent harness label (default: claude)",
+      "--model <id>    Optional exact model ID recorded as claim attribution comment",
+      "--repo <name>   Force a configured repository's control plane",
+      "--json          Print raw JSON output",
+    ],
+    examples: [
+      "factory ticket claim CLNT-616 --agent claude --model claude-opus-4-6",
+      "factory ticket claim CLNT-9354 --agent antigravity --model gemini-4-neon",
+      "factory ticket claim GH-2426",
+    ],
+  },
+  unclaim: {
+    summary: "Release a claimed ticket back to Todo",
+    usage: "factory ticket unclaim <ISSUE-ID> [--repo <name>] [--json]",
+    flags: [
+      "--repo <name>   Force a configured repository's control plane",
+      "--json          Print raw JSON output",
+    ],
+    examples: ["factory ticket unclaim CLNT-616"],
+  },
+  comment: {
+    summary: "Post a comment on a ticket",
+    usage:
+      'factory ticket comment <ISSUE-ID> [--body|-b "<text>" | [--] "<text>"]',
+    flags: [
+      '--body, -b "<text>"  Comment body (alternative to positional text)',
+      "--repo <name>        Force a configured repository's control plane",
+      "--json               Print raw JSON output",
+    ],
+    examples: [
+      'factory ticket comment CLNT-616 "verified: 42 tests pass"',
+      'factory ticket comment GH-2426 -b "PR opened"',
+      'factory ticket comment OPS-164 --body "Investigating"',
+    ],
+  },
+  triage: {
+    summary: "Move a ticket to Triage and post a rationale comment",
+    usage: 'factory ticket triage <ISSUE-ID> --comment "<text>"',
+    flags: [
+      '--comment "<text>"  Required rationale comment',
+      "--repo <name>       Force a configured repository's control plane",
+      "--json              Print raw JSON output",
+    ],
+    examples: [
+      'factory ticket triage CLNT-616 --comment "Owned Paths need revision"',
+    ],
+  },
+  answer: {
+    summary:
+      "Answer a Blocked ticket (moves Blocked -> Todo) and post a comment",
+    usage: 'factory ticket answer <ISSUE-ID> [--] "<text>"',
+    flags: [
+      "--repo <name>   Force a configured repository's control plane",
+      "--json          Print raw JSON output",
+    ],
+    examples: ['factory ticket answer CLNT-616 "Use the existing token cache"'],
+  },
+  detail: {
+    summary: "Append or replace Markdown in a ticket description",
+    usage: 'factory ticket detail <ISSUE-ID> [--replace] [--] "<markdown>"',
+    flags: [
+      "--replace       Replace the entire description instead of appending",
+      "--repo <name>   Force a configured repository's control plane",
+      "--json          Print raw JSON output",
+    ],
+    examples: [
+      'factory ticket detail CLNT-616 -- "## Acceptance criteria\\n- [ ] ..."',
+      'factory ticket detail GH-2426 --replace -- "## Owned Paths\\n- tools/ticket.mjs"',
+    ],
+  },
+  labels: {
+    aliases: ["label"],
+    summary: "Read or update labels on a ticket",
+    usage:
+      "factory ticket labels <ISSUE-ID> [--add <label>]... [--remove <label>]...",
+    flags: [
+      "--add <label>     Add a label (repeatable)",
+      "--remove <label>  Remove a label (repeatable)",
+      "--repo <name>     Force a configured repository's control plane",
+      "--json            Print raw JSON output",
+    ],
+    examples: [
+      "factory ticket labels CLNT-616",
+      "factory ticket labels CLNT-616 --add ai:needs-review --remove ai:in-progress",
+    ],
+  },
+  state: {
+    summary: "Transition ticket state and/or update labels",
+    usage:
+      'factory ticket state <ISSUE-ID> ["<State>"] [--add <label>] [--remove <label>] [--unassign] [--comment "<text>"] [--pr <ref>] [--merge-sha <sha>]',
+    flags: [
+      "--add <label>       Add a label (repeatable)",
+      "--remove <label>    Remove a label (repeatable)",
+      "--unassign          Clear the ticket assignee",
+      '--comment "<text>"  Post a comment after the transition succeeds',
+      "--pr <ref>          PR number, #N, or URL (Done transitions only)",
+      "--merge-sha <sha>   Merged commit SHA (Done transitions only)",
+      "--repo <name>       Force a configured repository's control plane",
+      "--json              Print raw JSON output",
+    ],
+    examples: [
+      'factory ticket state CLNT-616 "In Review" --add ai:needs-review',
+      "factory ticket state GH-2426 Done --pr 2450 --merge-sha abcdef1",
+    ],
+  },
+  file: {
+    aliases: ["create"],
+    summary: "File a new ticket in Triage (or Todo with --todo / --state)",
+    usage:
+      'factory ticket file --title "<title>" [--team <KEY>] [--repo <name>] [--from <ref>] [--body "<md>" | --body-file <path>] [--state "<name>" | --todo] [--assignee <name|self>] [--type <type>] [--area <area>] [--source <src>] [--label <label>] [--project <name>] [--parent <ISSUE-ID>] [--priority <0-4>] [--dedupe-key "<key>"]',
+    flags: [
+      '--title "<title>"       Required issue title',
+      "--team <KEY>            Linear team key (required on Linear)",
+      "--repo <name>           Target repository from config/repos.yaml",
+      "--from <ref>            Source ticket ref (e.g. owner/repo#123)",
+      '--body "<md>"           Issue description markdown (mutually exclusive with --body-file)',
+      "--body-file <path>      Read description markdown from file (or - for stdin)",
+      '--state "<name>"        Target workflow state (mutually exclusive with --todo)',
+      "--todo                  Create in Todo with ai:agent-ready instead of Triage",
+      "--assignee <name|self>  Assign ticket on creation (self/@me resolves to viewer)",
+      "--type <type>           Adds type:<type> label (bug, feature, maintenance, ...)",
+      "--area <area>           Adds area:<area> label (repeatable)",
+      "--source <src>          Adds source:<src> label (default: agent)",
+      "--label <label>         Additional label (repeatable)",
+      "--project <name>        Linear project name (or UUID)",
+      "--parent <ISSUE-ID>     Linear parent issue ID for sub-issues",
+      "--priority <0-4>        Linear priority (0=none, 1=urgent, 2=high, 3=medium, 4=low)",
+      '--dedupe-key "<key>"    Idempotency key to reuse a matching open issue',
+      "--json                  Print raw JSON output",
+    ],
+    examples: [
+      'factory ticket file --team OPS --title "Fix cron" --type bug --project Ops --priority 2',
+      'factory ticket create --team WM --title "Sub-task" --parent WM-100 --state "In Progress" --assignee self --body-file spec.md',
+      'factory ticket file --from watt-mind/factory#123 --title "Follow-up" --type maintenance',
+    ],
+  },
+  list: {
+    aliases: ["search"],
+    summary: "List or search tickets across Linear or GitHub with filters",
+    usage:
+      'factory ticket list [query] [--team <KEY>] [--project <name>] [--parent <ISSUE-ID>] [--state "<name>" | --open | --all-states] [--label <name>]... [--assignee <name|self>] [--query "<text>"] [--limit <N>] [--repo <name>] [--json]',
+    flags: [
+      "--team <KEY>            Linear team key (routes to Linear unless --repo is set)",
+      "--project <name>        Filter by project name",
+      "--parent <ISSUE-ID>     Filter by parent issue ID (Linear sub-issues)",
+      '--state "<name>"        Exact state filter (e.g. "In Progress", "Todo", "Done", "open", "closed")',
+      "--open                  Open tickets only (default when neither --state nor --all-states is set)",
+      "--all-states            Include completed, canceled, and closed tickets",
+      "--label <name>          Require label (repeatable)",
+      "--assignee <name|self>  Filter by assignee (self/@me resolves to viewer)",
+      '--query "<text>"        Case-insensitive substring match on title/description',
+      "--limit <N>             Max tickets to return (default: 50, max: 250)",
+      "--repo <name>           Force a configured repository's control plane",
+      "--json                  Print normalized JSON array",
+    ],
+    examples: [
+      "factory ticket list --team CLNT --project Desktop --open",
+      "factory ticket list --parent CLNT-9210 --all-states",
+      'factory ticket search "desktop" --team CLNT --assignee self --limit 20',
+      "factory ticket list --repo factory --label type:bug --json",
+    ],
+  },
+  inflight: {
+    summary: "List In Progress tickets for a team/project",
+    usage:
+      "factory ticket inflight --team <KEY> [--project <name>] [--repo <name>] [--json]",
+    flags: [
+      "--team <KEY>      Team key",
+      "--project <name>  Filter by project name",
+      "--repo <name>     Force a configured repository's control plane",
+      "--json            Print raw JSON output",
+    ],
+    examples: ["factory ticket inflight --team WM --project Factory"],
+  },
+  queue: {
+    summary: "List agent-ready dispatchable tickets",
+    usage:
+      "factory ticket queue (--repo <name> | --team <KEY>) [--project <name>] [--json]",
+    flags: [
+      "--repo <name>     Configured repository name",
+      "--team <KEY>      Team key",
+      "--project <name>  Filter by project name",
+      "--json            Print raw JSON output",
+    ],
+    examples: [
+      "factory ticket queue --repo factory",
+      "factory ticket queue --team CLNT",
+    ],
+  },
+  budget: {
+    summary: "Show cached Linear API rate-limit budget",
+    usage: "factory ticket budget [--json]",
+    flags: ["--json            Print raw JSON output"],
+    examples: ["factory ticket budget"],
+  },
+  "linear-summary": {
+    summary: "Summarize recent Linear API requests from local telemetry",
+    usage: "factory ticket linear-summary [--minutes <N>] [--json]",
+    flags: [
+      "--minutes <N>     Lookback window in minutes (default: 60)",
+      "--json            Print raw JSON output",
+    ],
+    examples: ["factory ticket linear-summary --minutes 60"],
+  },
+  raw: {
+    summary:
+      "Execute a raw GraphQL query or mutation against the control plane",
+    usage:
+      "factory ticket raw '<graphql>' [--var key=value]... [--repo <name>]",
+    flags: [
+      "--var key=value   GraphQL variable (repeatable)",
+      "--repo <name>     Force a configured repository's control plane",
+    ],
+    examples: ["factory ticket raw 'query { viewer { id name } }'"],
+  },
+};
+
+/** Format top-level or per-verb CLI usage text. Returns null for unknown verbs. */
+export function formatHelp(verbName = null) {
+  if (verbName) {
+    const canonical = VERB_ALIASES[verbName] ?? verbName;
+    const spec = VERB_HELP[canonical];
+    if (!spec) return null;
+    const lines = [`Usage: ${spec.usage}`, "", spec.summary];
+    if (spec.aliases?.length) {
+      lines.push(`Aliases: ${spec.aliases.join(", ")}`);
+    }
+    if (spec.flags?.length) {
+      lines.push("", "Flags:", ...spec.flags.map((f) => `  ${f}`));
+    }
+    if (spec.examples?.length) {
+      lines.push("", "Examples:", ...spec.examples.map((e) => `  ${e}`));
+    }
+    return lines.join("\n");
+  }
+
+  const verbLines = Object.entries(VERB_HELP).map(([name, spec]) => {
+    const label = spec.aliases?.length
+      ? `${name} (${spec.aliases.join(", ")})`
+      : name;
+    return `  ${label.padEnd(24)} ${spec.summary}`;
+  });
+  return [
+    "Usage: factory ticket <verb> [args] [flags]",
+    "       factory ticket <verb> --help",
+    "",
+    "Identifiers:",
+    "  CLNT-616, OPS-164        Linear issue key (routes to Linear unless --repo is set)",
+    "  GH-2426, gh-2426         Current repository's GitHub issue #2426",
+    "  owner/repo#123, repo#123 Explicit GitHub issue ref",
+    "",
+    "Verbs:",
+    ...verbLines,
+    "",
+    "Global flags:",
+    "  --repo <name>            Override repository / control-plane selection",
+    "  --json                   Output structured JSON",
+    "  -h, --help               Show help (top-level or for a specific verb)",
+    "",
+    "Examples:",
+    "  factory ticket get GH-2426",
+    "  factory ticket get OPS-164",
+    '  factory ticket comment GH-2426 -b "Verified locally"',
+    '  factory ticket file --team OPS --title "Fix cron" --project Ops --priority 2',
+  ].join("\n");
+}
+
+/**
+ * Claim a ticket via the control plane and, when `--model` is supplied and the
+ * claim wins the race, post a concise attribution comment (`Claimed by
+ * <harness> (<model>)`) so exact model attribution is visible on the ticket
+ * without polluting workspace labels (GH-2498).
+ */
+export async function claimTicket(
+  cp,
+  key,
+  { harness = "claude", model = null } = {},
+) {
+  const result = await cp.claim(key, { harness });
+  const trimmedModel = typeof model === "string" ? model.trim() : "";
+  if (result.ok && trimmedModel) {
+    await commentWithRetry(cp, key, `Claimed by ${harness} (${trimmedModel})`);
+    return { ...result, harness, model: trimmedModel };
+  }
+  return result;
+}
 
 const VERBS = {
   async get() {
     const key = normalizeTicketRef(positional[0]);
     const issue = await controlPlane(key).getTicket(key);
     out(issue, formatTicket(issue));
+  },
+
+  async show() {
+    return VERBS.get();
+  },
+
+  async view() {
+    return VERBS.get();
   },
 
   async comments() {
@@ -1318,13 +1996,15 @@ const VERBS = {
   async claim() {
     const key = normalizeTicketRef(positional[0]);
     const harness = flag("agent", "claude");
+    const model = flag("model")?.trim() || null;
     // Linear has no compare-and-swap; the adapter's read-back IS the
     // concurrency control. `ok: false` is a lost race, not a transport error.
-    const result = await controlPlane(key).claim(key, { harness });
+    const cp = controlPlane(key);
+    const result = await claimTicket(cp, key, { harness, model });
     out(
       result,
       result.ok
-        ? `claimed ${key} as ${result.assignee}`
+        ? `claimed ${key} as ${result.assignee}${model ? ` (${harness} / ${model})` : ""}`
         : `LOST RACE on ${key} — now assigned to ${result.assignee ?? "someone else"}; take the next ticket`,
     );
     if (!result.ok) process.exit(1);
@@ -1342,9 +2022,12 @@ const VERBS = {
   },
 
   async comment() {
+    const body = flag("body") ?? shortFlag("b") ?? positional[1];
+    if (!positional[0] || !body)
+      throw new Error(
+        `usage: comment <ISSUE-ID> [--body|-b "<text>" | [--] "<text>"]`,
+      );
     const key = normalizeTicketRef(positional[0]);
-    const body = positional[1];
-    if (!body) throw new Error(`usage: comment <ISSUE-ID> [--] "<text>"`);
     await controlPlane(key).comment(key, body);
     out({ ok: true, identifier: key }, `commented on ${key}`);
   },
@@ -1535,6 +2218,12 @@ const VERBS = {
           `Cannot add ai:agent-ready on ${key}: Owned Paths closure policy not satisfied:\n${gaps.map((g) => `- ${g}`).join("\n")}`,
         );
       }
+      const verificationGaps = verificationCheckMessages(issue);
+      if (verificationGaps.length) {
+        throw new Error(
+          `Cannot add ai:agent-ready on ${key}: verification readiness not satisfied:\n${verificationGaps.map((g) => `- ${g}`).join("\n")}`,
+        );
+      }
     }
 
     await transitionThenComment(
@@ -1555,14 +2244,53 @@ const VERBS = {
     const team = flag("team");
     const title = flag("title");
     const dedupeKey = flag("dedupe-key")?.trim() || undefined;
-    const usage = `usage: file --title "..." [--from owner/repo#N | --repo name] [--team CLNT] [--body "..."] [--type bug] [--area x] [--source agent] [--todo] [--dedupe-key "..."]`;
+    const project = flag("project")?.trim() || undefined;
+    const parent = flag("parent")?.trim() || undefined;
+    const assignee = flag("assignee")?.trim() || undefined;
+    const hasState = has("state");
+    const rawState = flag("state");
+    if (hasState && (!rawState || !rawState.trim())) {
+      const err = new Error("--state requires a non-empty state name");
+      err.exitCode = 2;
+      throw err;
+    }
+    if (has("todo") && hasState) {
+      const err = new Error("cannot combine --todo and --state");
+      err.exitCode = 2;
+      throw err;
+    }
+    if (has("body") && has("body-file")) {
+      const err = new Error("cannot combine --body and --body-file");
+      err.exitCode = 2;
+      throw err;
+    }
+    const rawPriority = flag("priority");
+    let priority;
+    if (rawPriority !== null) {
+      const trimmed = String(rawPriority).trim();
+      if (!/^[0-4]$/.test(trimmed)) {
+        throw new Error(
+          `invalid --priority ${JSON.stringify(rawPriority)}: expected an integer 0-4 (0=none, 1=urgent, 2=high, 3=medium, 4=low)`,
+        );
+      }
+      priority = Number(trimmed);
+    }
+    const usage = `usage: file --title "..." [--from owner/repo#N | --repo name] [--team CLNT] [--body "..." | --body-file <path>] [--state "<name>" | --todo] [--assignee <name|self>] [--type bug] [--area x] [--source agent] [--label x] [--project <name>] [--parent <ISSUE-ID>] [--priority <0-4>] [--dedupe-key "..."]`;
     // Argument shape first: a missing title is a usage error, not a routing one.
     if (!title) throw new Error(usage);
+    const body = has("body-file")
+      ? readBodyFile(flag("body-file"))
+      : flag("body", "");
     const cp = controlPlane(undefined, { forFile: true, team });
     if (!team && cp.kind !== "github") throw new Error(usage);
 
-    // New findings land in Triage unless they already meet the agent-ready bar.
-    const stateName = has("todo") ? "Todo" : "Triage";
+    // New findings land in Triage unless they already meet the agent-ready bar
+    // or the caller explicitly passed --state.
+    const stateName = hasState
+      ? rawState.trim()
+      : has("todo")
+        ? "Todo"
+        : "Triage";
     const wanted = [
       ...(flag("type") ? [`type:${flag("type")}`] : []),
       ...flagAll("area").map((a) => `area:${a}`),
@@ -1570,15 +2298,87 @@ const VERBS = {
       ...(has("todo") ? ["ai:agent-ready"] : []),
       ...flagAll("label"),
     ];
+    if (wanted.includes("ai:agent-ready")) {
+      const verificationGaps = verificationCheckMessages({ description: body });
+      if (verificationGaps.length) {
+        throw new Error(
+          `Cannot create ticket with ai:agent-ready: verification readiness not satisfied:\n${verificationGaps.map((g) => `- ${g}`).join("\n")}`,
+        );
+      }
+    }
     await fileTicket(cp, {
       team,
       title,
-      body: flag("body", ""),
+      body,
       labels: wanted,
       state: stateName,
-      projectId: flag("project") || undefined,
+      project,
+      parent,
+      priority,
+      assignee,
       dedupeKey,
     });
+  },
+
+  async create() {
+    return VERBS.file();
+  },
+
+  async list() {
+    if (has("open") && has("all-states")) {
+      const err = new Error("cannot combine --open and --all-states");
+      err.exitCode = 2;
+      throw err;
+    }
+    const hasState = has("state");
+    const rawState = flag("state");
+    if (hasState && (!rawState || !rawState.trim())) {
+      const err = new Error("--state requires a non-empty state name");
+      err.exitCode = 2;
+      throw err;
+    }
+    if (hasState && has("all-states")) {
+      const err = new Error("cannot combine --state and --all-states");
+      err.exitCode = 2;
+      throw err;
+    }
+    const limit = parseListLimit(has("limit") ? (flag("limit") ?? "") : null);
+    let team = flag("team")?.trim() || undefined;
+    let project = flag("project")?.trim() || undefined;
+    const parent = flag("parent")?.trim() || undefined;
+    const state = hasState ? rawState.trim() : undefined;
+    const allStates = has("all-states");
+    const open = has("open") || (!state && !allStates);
+    const labels = flagAll("label");
+    const assignee = flag("assignee")?.trim() || undefined;
+    const query = (flag("query") ?? positional[0] ?? "").trim() || undefined;
+
+    const repoFlag = flag("repo");
+    const cp = controlPlane(undefined, { forList: true, team, parent });
+    if (repoFlag && cp.kind === "linear") {
+      const repos = getRepos();
+      const repoName = resolveRepoName({ repos, repoFlag });
+      const cfg = repoName ? repos.get(repoName) : null;
+      if (!team && cfg?.team) team = cfg.team;
+      if (!project && cfg?.project) project = cfg.project;
+    }
+    const rows = await cp.list({
+      ...(team ? { team } : {}),
+      ...(project ? { project } : {}),
+      ...(parent ? { parent } : {}),
+      ...(state ? { state } : {}),
+      open,
+      allStates,
+      ...(labels.length ? { labels } : {}),
+      ...(assignee ? { assignee } : {}),
+      ...(query ? { query } : {}),
+      limit,
+    });
+    out(rows.map(summarizeTicketForList), formatTicketList(rows));
+  },
+
+  async search() {
+    return VERBS.list();
   },
 
   async inflight() {
@@ -1683,12 +2483,35 @@ const VERBS = {
  */
 export async function main() {
   installLinearBudgetCapture();
-  if (!verb || has("help") || !VERBS[verb]) {
-    console.log(`verbs: ${Object.keys(VERBS).join(", ")}\n`);
-    console.log(
-      import.meta.file ? "see the header of tools/ticket.mjs for usage" : "",
+  if (
+    !verb ||
+    verb === "--help" ||
+    verb === "-h" ||
+    (verb === "help" && !positional[0])
+  ) {
+    console.log(formatHelp());
+    process.exit(0);
+  }
+  if (verb === "help") {
+    const text = formatHelp(positional[0]);
+    if (text) {
+      console.log(text);
+      process.exit(0);
+    }
+    console.error(
+      `ticket help: unknown verb ${JSON.stringify(positional[0])}\n`,
     );
-    process.exit(verb && !VERBS[verb] ? 2 : 0);
+    console.log(formatHelp());
+    process.exit(2);
+  }
+  if (!VERBS[verb]) {
+    console.error(`ticket: unknown verb ${JSON.stringify(verb)}\n`);
+    console.log(formatHelp());
+    process.exit(2);
+  }
+  if (hasHelpFlag(argv)) {
+    console.log(formatHelp(verb));
+    process.exit(0);
   }
   try {
     await VERBS[verb]();

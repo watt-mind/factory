@@ -69,6 +69,9 @@ body:
         path, so a comma-separated list or a stray space is silently dropped and the
         task then dispatches with a narrower scope than you wrote.
         Generated output must be listed with its source.
+        If a legitimately wide glob/directory or repo-wide change cannot be narrowed to concrete files,
+        add `- **Broad scope:** exclusive — <rationale>` (exclusive lock over the declared scope)
+        or `- **Broad scope:** repo-exclusive — <rationale>` (exclusive lock over the repository).
       value: |
         - 
         -
@@ -79,15 +82,32 @@ body:
     attributes:
       label: Verification Command
       description: >-
-        A command that actually runs in this repo and fails when the work is wrong.
+        A targeted command that actually runs in this repo and fails when the work is wrong.
         The agent runs exactly this and will not open a PR on failing output.
         Include the formatting and lint checks CI runs, or a task can pass here and still land red.
+        Do not use generic substitutes (e.g. bare `git diff --check`) or vague "verify manually".
+        If no meaningful command exists, use the Manual Verification field below instead (or pair both for automated + manual QA).
       value: |
         ```
         bun test --timeout 20000 --max-concurrency=4 event-runtime/lib && bun run format:check && bun run lint
         ```
     validations:
-      required: true
+      required: false
+  - type: textarea
+    id: manual_verification
+    attributes:
+      label: Manual Verification
+      description: >-
+        Optional when a targeted Verification Command exists; required as a structured fallback
+        when no meaningful automated command exists. Include all four fields (Setup, Steps, Pass criteria,
+        Evidence) plus any unavailable device/environment or human dependency.
+      placeholder: |
+        - **Setup:** environment, browser or device, and test data
+        - **Steps:** reproducible steps to open, act, or observe
+        - **Pass criteria:** observable result that confirms the fix
+        - **Evidence:** screenshot, trace, or reviewer sign-off to attach
+    validations:
+      required: false
   - type: dropdown
     id: type
     attributes:
