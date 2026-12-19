@@ -6,9 +6,9 @@
  * Antigravity/Gemini brain, Pi), Factory logs/event-runtime, and optional
  * extra sources (e.g. k3s bot PVCs):
  *   Lane 1 (Lossless Raw Archive): Gzips and uploads raw transcripts plus
- *     WAL-safe event-runtime snapshots to Cloudflare R2 (`wm-session-traces`).
+ *     WAL-safe event-runtime snapshots to R2 or Azure Blob (TRACE_SYNC_AZURE_CONTAINER_SAS_URL).
  *     Optionally prunes local interactive transcripts older than N days only
- *     after verifying the exact R2 object exists (`--prune-local`).
+ *     after verifying the exact backup object exists (`--prune-local`).
  *   Lane 2 (Redacted Observability): Parses transcripts via `lib/transcript.mjs`,
  *     scrubs secrets, and pushes idempotent traces to Watt Mind Langfuse
  *     routed by project (`employees`, `factory`, `bots`).
@@ -20,6 +20,7 @@
  *   factory trace-sync --status [--json]
  */
 
+import { createAzureClient } from "./trace-sync-azure.mjs";
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -169,6 +170,7 @@ export function loadTraceSyncConfig({
     localRetentionDays,
     concurrency,
     chunkSize,
+    azureContainerSasUrl: get("TRACE_SYNC_AZURE_CONTAINER_SAS_URL", null),
     r2: {
       bucket: get("TRACE_SYNC_R2_BUCKET", DEFAULT_R2_BUCKET),
       endpoint: get("TRACE_SYNC_R2_ENDPOINT").replace(/\/+$/, ""),
@@ -1030,7 +1032,7 @@ export function formatRawR2Key({ host, user, source, mtimeMs, relPath }) {
 
 /**
  * Prune local non-extra transcript files older than retentionDays ONLY after
- * confirming the backed-up object exists in R2.
+ * confirming the backed-up object exists in the configured raw store.
  */
 export async function pruneLocalFiles(
   items,
@@ -1247,7 +1249,7 @@ export function releaseSyncLock(lockPath) {
 }
 
 /**
- * Execute one end-to-end trace-sync pass (R2 raw backup + Langfuse push + optional prune).
+ * Execute one end-to-end trace-sync pass (raw backup + Langfuse push + optional prune).
  */
 export async function runTraceSync({
   config,
@@ -1264,6 +1266,12 @@ export async function runTraceSync({
   fetchFn = fetch,
   nowMs = Date.now(),
 } = {}) {
+  const rawClient =
+    config.azureContainerSasUrl == null
+      ? s3Client
+      : createAzureClient(config.azureContainerSasUrl, fetchFn);
+  if (config.azureContainerSasUrl != null && !s3Client)
+    throw new Error("R2 manifest storage is required for Azure trace sync");
   const lockPath =
     !dryRun && config.statePath ? `${config.statePath}.lock` : null;
   if (lockPath) {
@@ -1343,7 +1351,7 @@ export async function runTraceSync({
 
         const needsR2Check =
           !langfuseOnly &&
-          s3Client &&
+          rawClient &&
           (!unchangedMeta || !prev?.r2Key || prev?.r2Sha256 !== prev?.sha256);
         const needsLangfuseCheck =
           !r2Only &&
@@ -1392,7 +1400,7 @@ export async function runTraceSync({
 
         if (
           !langfuseOnly &&
-          s3Client &&
+          rawClient &&
           (force || r2Sha256 !== sha256 || !r2Key)
         ) {
           const targetKey = formatRawR2Key({
@@ -1405,7 +1413,7 @@ export async function runTraceSync({
           const gz = Bun.gzipSync(rawBytes);
           if (!dryRun) {
             try {
-              await writeS3WithRetry(s3Client, targetKey, gz, {
+              await writeS3WithRetry(rawClient, targetKey, gz, {
                 type: "application/gzip",
               });
               r2Key = targetKey;
@@ -1417,7 +1425,7 @@ export async function runTraceSync({
             } catch (err) {
               errorCount++;
               bumpHarness(item.harness, { errors: 1 });
-              errors.push(`r2 upload ${targetKey}: ${err.message}`);
+              errors.push(`raw upload ${targetKey}: ${err.message}`);
             }
           } else {
             r2Key = targetKey;
@@ -1516,7 +1524,7 @@ export async function runTraceSync({
     }
 
     // Event-runtime snapshot (runtime.db + content-addressed artifacts)
-    if (!langfuseOnly && s3Client) {
+    if (!langfuseOnly && rawClient) {
       const rt = discoverEventRuntime({ homeDir });
       if (
         rt.dbFile &&
@@ -1537,7 +1545,7 @@ export async function runTraceSync({
             const dbGz = Bun.gzipSync(readFileSync(tmpDb));
             const day = new Date(nowMs).toISOString().slice(0, 10);
             const dbKey = `raw/${config.host}/${config.user}/event-runtime/${day}/runtime.db.gz`;
-            await writeS3WithRetry(s3Client, dbKey, dbGz, {
+            await writeS3WithRetry(rawClient, dbKey, dbGz, {
               type: "application/gzip",
             });
             state.runtimeDb = {
@@ -1575,7 +1583,7 @@ export async function runTraceSync({
           const gz = Bun.gzipSync(readFileSync(art.absPath));
           const artKey = `raw/${config.host}/${config.user}/event-runtime/artifacts/${art.sha256}.gz`;
           if (!dryRun) {
-            await writeS3WithRetry(s3Client, artKey, gz, {
+            await writeS3WithRetry(rawClient, artKey, gz, {
               type: "application/gzip",
             });
             state.artifacts[art.sha256] = {
@@ -1610,7 +1618,7 @@ export async function runTraceSync({
         (st.walSize ?? 0) !== oc.walSize;
       const needsOcR2 =
         !langfuseOnly &&
-        Boolean(s3Client) &&
+        Boolean(rawClient) &&
         (force || !state.opencodeDb?.r2Key || ocStampChanged(state.opencodeDb));
       const needsOcLangfuse =
         !r2Only &&
@@ -1632,7 +1640,7 @@ export async function runTraceSync({
             const dbGz = Bun.gzipSync(readFileSync(tmpDb));
             const day = new Date(nowMs).toISOString().slice(0, 10);
             const dbKey = `raw/${config.host}/${config.user}/opencode/${day}/opencode.db.gz`;
-            await writeS3WithRetry(s3Client, dbKey, dbGz, {
+            await writeS3WithRetry(rawClient, dbKey, dbGz, {
               type: "application/gzip",
             });
             state.opencodeDb = {
@@ -1851,7 +1859,7 @@ export async function runTraceSync({
 
     let pruneResult = { prunedFiles: 0, prunedBytes: 0, skippedUnverified: 0 };
     if (pruneLocal) {
-      pruneResult = await pruneLocalFiles(items, state.files, s3Client, {
+      pruneResult = await pruneLocalFiles(items, state.files, rawClient, {
         retentionDays,
         nowMs,
         dryRun,
