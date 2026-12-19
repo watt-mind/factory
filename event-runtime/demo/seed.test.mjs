@@ -1,10 +1,14 @@
 import { tmpDir } from "../test-support/tmp.mjs?file=event-runtime-demo-seed-test-mjs";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { cpus as osCpus } from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadAdjustedTimeout } from "../cli/test-helpers.mjs";
+import { mirrorsRoot } from "../lib/config.mjs";
+import { loadRepos } from "../lib/repos.mjs";
+import { mirrorPath } from "../lib/repository.mjs";
 import { validate } from "../lib/schema.mjs";
 
 const CLI = fileURLToPath(new URL("../cli.mjs", import.meta.url));
@@ -327,6 +331,55 @@ describe("triage-scan write-detail contract (WM-352)", () => {
   });
 });
 
+/**
+ * Pre-create every registry repo's bare mirror under the suite's
+ * FACTORY_EVENT_HOME from a one-commit local fixture (WM-1172).
+ *
+ * The seed's triage-scan@1 runs in a repository workspace, so planning it pins
+ * a SHA through lib/repository.mjs syncMirror(): clone the mirror from the
+ * repo's local checkout, else from GitHub; fetch it on every later plan. CI
+ * resolves config/repos.example.yaml, whose `factory` checkout
+ * (~/Develop/factory) does not exist on a runner, so the planner tick ran a
+ * blocking network `git clone --mirror` of github.com/watt-mind/factory on the
+ * initial seed and a `git fetch` on the re-seed. GitHub latency then decided
+ * whether the triage-scan proposal appeared inside the seed's 30s wait
+ * ("timed out waiting for proposal for triage-scan@1"). A pre-existing mirror
+ * whose origin is a local path keeps planning hermetic: syncMirror only
+ * fetches, and that fetch never leaves the machine.
+ */
+function seedHermeticMirrors(home) {
+  const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  const git = (args, cwd) =>
+    execFileSync("git", args, { cwd, env: gitEnv, stdio: "pipe" });
+  const fixture = path.join(home, "repo-fixture");
+  git(["init", "--quiet", "--initial-branch", "develop", fixture]);
+  git(
+    [
+      "-c",
+      "user.name=seed-test",
+      "-c",
+      "user.email=seed-test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "--message",
+      "seed fixture",
+    ],
+    fixture,
+  );
+  const repos = loadRepos();
+  // Every repo's configured base must resolve in its mirror.
+  for (const base of new Set([...repos.values()].map((repo) => repo.base))) {
+    if (base !== "develop") git(["branch", base], fixture);
+  }
+  const root = mirrorsRoot(home);
+  for (const name of repos.keys()) {
+    git(["clone", "--mirror", "--quiet", fixture, mirrorPath(name, root)]);
+  }
+}
+
 describe("seed & re-seed deduplication (OPS-464)", () => {
   let home;
   let port;
@@ -336,6 +389,7 @@ describe("seed & re-seed deduplication (OPS-464)", () => {
 
   beforeAll(async () => {
     home = tmpDir("evrt-seed-test-");
+    seedHermeticMirrors(home);
     // Ask the OS for a genuinely free port instead of pid-modulo arithmetic:
     // on a shared self-hosted runner a leftover server from an earlier
     // (aborted) job can squat any precomputed port, and the seed then fails
