@@ -1419,7 +1419,12 @@ test("SkillEvaluator quality config, proceed-with-gates trigger, and factory-wor
 });
 
 test("skill-only targets preserve full SKILL.md on command/skill name collisions", () => {
-  for (const name of ["factory-arena", "factory-baseline", "factory-swarm"]) {
+  for (const name of [
+    "factory-arena",
+    "factory-baseline",
+    "factory-gauntlet",
+    "factory-swarm",
+  ]) {
     const source = readFileSync(
       path.join(ROOT, "shared", "skills", name, "SKILL.md"),
       "utf8",

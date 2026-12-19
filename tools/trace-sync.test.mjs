@@ -1307,3 +1307,43 @@ describe("Muse and OpenCode provider-layer collection", () => {
     }
   });
 });
+
+test("Azure receives raw uploads and prune checks while R2 retains only the manifest", async () => {
+  const homeDir = makeTempHome();
+  try {
+    const file = path.join(homeDir, ".claude/projects/demo/session.jsonl");
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, "{}\n");
+    utimesSync(file, 1, 1);
+    const config = loadTraceSyncConfig({
+      homeDir,
+      env: {
+        TRACE_SYNC_HOST: "demo",
+        TRACE_SYNC_AZURE_CONTAINER_SAS_URL:
+          "https://example.blob.core.windows.net/traces?sr=c&sp=rw&sig=fake",
+      },
+    });
+    const s3Client = makeFakeS3();
+    const methods = [];
+    const result = await runTraceSync({
+      config,
+      homeDir,
+      s3Client,
+      r2Only: true,
+      pruneLocal: true,
+      fetchFn: async (url, init) => {
+        methods.push(init.method);
+        return new Response(null, {
+          status: init.method === "PUT" ? 201 : 404,
+        });
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(methods).toEqual(["PUT", "HEAD"]);
+    expect(existsSync(file)).toBe(true);
+    expect([...s3Client.store.keys()]).toEqual(["_manifests/demo.json"]);
+    expect(readFileSync(config.statePath, "utf8")).not.toContain("sig=fake");
+  } finally {
+    rmSync(homeDir, { recursive: true, force: true });
+  }
+});
