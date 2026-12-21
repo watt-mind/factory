@@ -1582,3 +1582,21 @@ test("emit --link symlinks Gemini skills into ~/.gemini/config/skills for Antigr
     rmSync(tempHome, { recursive: true, force: true });
   }
 });
+
+test("the core plugin leaves its version unset so installs track commits", () => {
+  const manifest = JSON.parse(
+    readFileSync(
+      path.join(ROOT, "plugins/core/.claude-plugin/plugin.json"),
+      "utf8",
+    ),
+  );
+  const marketplace = JSON.parse(
+    readFileSync(path.join(ROOT, ".claude-plugin/marketplace.json"), "utf8"),
+  );
+  const entry = marketplace.plugins.find((plugin) => plugin.name === "core");
+
+  expect(manifest.name).toBe("core");
+  expect(entry.source).toBe("./plugins/core");
+  expect(manifest).not.toHaveProperty("version");
+  expect(entry).not.toHaveProperty("version");
+});
