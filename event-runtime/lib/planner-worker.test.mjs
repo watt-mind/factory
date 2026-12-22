@@ -54,6 +54,25 @@ test("planner worker reports an aged main-loop heartbeat and clears it on recove
   }
 });
 
+test("stop() issued during worker startup waits for the thread to finish starting (WM-1163)", async () => {
+  // serve gets SIGTERM right after it binds, while this thread is still
+  // loading. Terminating it there segfaulted Bun 1.3.14 on Linux CI.
+  const logs = [];
+  const planner = startPlannerWorker({
+    eventHome: tmpDir("planner-early-stop-"),
+    log: (line) => logs.push(line),
+  });
+  const messages = [];
+  planner.worker.on("message", (msg) => messages.push(msg?.type));
+  const exitCode = new Promise((resolve) =>
+    planner.worker.once("exit", resolve),
+  );
+  await planner.stop();
+  expect(await exitCode).toBe(0);
+  expect(messages).toContain("ready");
+  expect(logs.filter((line) => line.includes("exited with code"))).toEqual([]);
+});
+
 test("an explicitly enabled hard heartbeat threshold terminates the wedged serve process", () => {
   const home = tmpDir("planner-hard-heartbeat-");
   const result = runStarvedWorker(home, {
