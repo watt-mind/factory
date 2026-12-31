@@ -1422,6 +1422,7 @@ test("skill-only targets preserve full SKILL.md on command/skill name collisions
   for (const name of [
     "factory-arena",
     "factory-baseline",
+    "factory-deeper",
     "factory-gauntlet",
     "factory-swarm",
   ]) {
