@@ -10,3 +10,6 @@ event-runtime/web/bun.lock
 site/bun.lock
 deploy/launchd/
 .factory/
+
+# Vendored third-party code (formatting owned upstream)
+extensions/buzz/vendor/
