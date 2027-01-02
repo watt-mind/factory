@@ -154,3 +154,6 @@ parentPort?.on("message", (msg) => {
     process.exit(0);
   }
 });
+
+// The supervisor waits for this before it may terminate the thread (WM-1163).
+parentPort?.postMessage({ type: "ready" });

@@ -110,9 +110,20 @@ export function startPlannerWorker({
   let mainLoopHeartbeat = null;
   let alive = true;
   let stopping = false;
+  // Bun 1.3.14 on Linux can segfault the whole process when terminate()
+  // lands while the worker is still starting up (WM-1163). The crash then
+  // spends seconds writing a core dump, which looks like a serve that ignores
+  // SIGTERM. stop() therefore waits until the thread has finished its
+  // top-level setup, or has already exited, before it terminates the thread.
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
 
   worker.on("message", (msg) => {
-    if (msg?.type === "planned") {
+    if (msg?.type === "ready") {
+      markStarted();
+    } else if (msg?.type === "planned") {
       lastPlannedAt = new Date().toISOString();
       log(`planner worker: planned ${msg.count} event(s)`);
     } else if (msg?.type === "error") {
@@ -154,6 +165,7 @@ export function startPlannerWorker({
 
   worker.on("exit", (code) => {
     alive = false;
+    markStarted();
     if (!(stopping && code === 0)) {
       log(`planner worker thread exited with code ${code}`);
     }
@@ -193,6 +205,7 @@ export function startPlannerWorker({
     },
     stop: async () => {
       stopping = true;
+      await started;
       try {
         worker.postMessage({ type: "main-loop-watchdog-disarm" });
         worker.postMessage({ type: "stop" });
